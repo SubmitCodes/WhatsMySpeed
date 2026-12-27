@@ -1035,6 +1035,8 @@ func isTaskbarChromeClass(className string) bool {
 		"Xaml_WindowedPopupClass",
 		"TaskbarFrame",
 		"PopupHost",
+		"SIBTranslucentLayer",
+		"DV2ControlHost",
 		"tooltips_class32",
 		"SysShadow",
 		"IME",
