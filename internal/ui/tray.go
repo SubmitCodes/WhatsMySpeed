@@ -44,6 +44,7 @@ const (
 	cmdRunSpeedTest    uint32 = 1014
 	cmdAutoStart       uint32 = 1015
 	cmdToggleHistory   uint32 = 1030
+	cmdToggleTrayIcon  uint32 = 1044
 	cmdThemeSystem     uint32 = 1016
 	cmdThemeDark       uint32 = 1017
 	cmdThemeLight      uint32 = 1018
@@ -169,9 +170,8 @@ func (t *TrayManager) DismissMenu() {
 	dismissActivePopupMenu()
 }
 
-// Remove deletes the system tray icon and frees its HICON resource.
-func (t *TrayManager) Remove() {
-	t.DismissMenu()
+// HideIcon removes the system tray notification icon while keeping the TrayManager ready for context menus.
+func (t *TrayManager) HideIcon() {
 	if t.added {
 		nid := t.buildNID(0, "")
 		_ = shellNotifyIconCall(nimDelete, &nid)
@@ -181,6 +181,12 @@ func (t *TrayManager) Remove() {
 		_, _, _ = procDestroyIcon.Call(t.hIcon)
 		t.hIcon = 0
 	}
+}
+
+// Remove deletes the system tray icon and frees its HICON resource.
+func (t *TrayManager) Remove() {
+	t.DismissMenu()
+	t.HideIcon()
 }
 
 func resetPositionDefaults(cfg config.Config) config.Config {
@@ -319,6 +325,7 @@ func buildContextMenuItemsWithAdapters(cfg config.Config, autoStart bool, adapte
 		},
 		{isSep: true},
 		{id: cmdToggleHistory, text: "Record History", checked: cfg.HistoryEnabled},
+		{id: cmdToggleTrayIcon, text: "Show Tray Icon", checked: !cfg.HideTrayIcon},
 		{id: cmdAutoStart, text: "Start with Windows", checked: autoStart},
 		{isSep: true},
 		{id: cmdOpenAbout, text: "About..."},

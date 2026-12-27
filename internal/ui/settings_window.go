@@ -146,6 +146,7 @@ const (
 	actUploadColorPicker
 	actResetCustom
 	actAutoStart
+	actTrayIconToggle
 	actHistoryToggle
 	actHistModeHourly
 	actHistModeDaily
@@ -481,6 +482,7 @@ type SettingsWindow struct {
 	histSwitchAnim   tweenState
 	pillSwitchAnim   tweenState
 	lockSwitchAnim   tweenState
+	traySwitchAnim   tweenState
 	advancedAnim     tweenState
 	tooltipAnim      tweenState
 	lastTipText      string
@@ -501,6 +503,7 @@ func NewSettingsWindow(app *App) *SettingsWindow {
 	initHist := 1.0
 	initPill := 0.0
 	initLock := 0.0
+	initTray := 1.0
 	if app != nil {
 		if app.cfg.StartWithWindows {
 			initPos = 1.0
@@ -509,6 +512,7 @@ func NewSettingsWindow(app *App) *SettingsWindow {
 		initHist = togglePosFromBool(app.cfg.HistoryEnabled)
 		initPill = togglePosFromBool(app.cfg.WidgetStyle == config.StylePill)
 		initLock = togglePosFromBool(app.cfg.LockPosition)
+		initTray = togglePosFromBool(!app.cfg.HideTrayIcon)
 	}
 	return &SettingsWindow{
 		app: app,
@@ -530,6 +534,7 @@ func NewSettingsWindow(app *App) *SettingsWindow {
 		histSwitchAnim:  tweenState{pos: initHist, from: initHist, target: initHist},
 		pillSwitchAnim:  tweenState{pos: initPill, from: initPill, target: initPill},
 		lockSwitchAnim:  tweenState{pos: initLock, from: initLock, target: initLock},
+		traySwitchAnim:  tweenState{pos: initTray, from: initTray, target: initTray},
 	}
 }
 
@@ -2397,6 +2402,11 @@ func (w *SettingsWindow) handleAction(act controlAction) {
 		return
 	case actAutoStart:
 		cfg.StartWithWindows = !cfg.StartWithWindows
+	case actTrayIconToggle:
+		if cfg.DisplayMode == config.ModeHide {
+			return
+		}
+		cfg.HideTrayIcon = !cfg.HideTrayIcon
 	case actHistoryToggle:
 		if cfg.HistoryEnabled && w.app != nil && w.app.history != nil {
 			_ = w.app.history.Flush()
@@ -2758,6 +2768,7 @@ func (w *SettingsWindow) stepAnimation() {
 	histDone := w.histSwitchAnim.step(dt)
 	pillDone := w.pillSwitchAnim.step(dt)
 	lockDone := w.lockSwitchAnim.step(dt)
+	trayDone := w.traySwitchAnim.step(dt)
 	advDone := w.advancedAnim.step(dt)
 	supportDone := w.supportPromptAnim.step(dt)
 	tipDone := w.tooltipAnim.step(dt)
@@ -2811,7 +2822,7 @@ func (w *SettingsWindow) stepAnimation() {
 		w.animGaugeFrac = targetFrac
 		w.animDisplay = targetVal
 	}
-	if gaugeDone && switchDone && themeDone && navDone && enterDone && histDone && pillDone && lockDone && advDone && supportDone && tipDone && fontScrollDone && adapterScrollDone && labelScrollDone && valueAnimScrollDone && previewAnimDone && hoverDone && prevHoverDone && pressDone {
+	if gaugeDone && switchDone && themeDone && navDone && enterDone && histDone && pillDone && lockDone && trayDone && advDone && supportDone && tipDone && fontScrollDone && adapterScrollDone && labelScrollDone && valueAnimScrollDone && previewAnimDone && hoverDone && prevHoverDone && pressDone {
 		w.stopAnimTimer()
 	}
 	w.invalidate()
@@ -4198,6 +4209,7 @@ func (w *SettingsWindow) applyConfirmedAction(kind confirmKind) {
 		cfg.ValueAnimation = def.ValueAnimation
 		cfg.NetworkAdapter = def.NetworkAdapter
 		cfg.NetworkAdapterName = def.NetworkAdapterName
+		cfg.HideTrayIcon = def.HideTrayIcon
 		cfg.FontFamily = def.FontFamily
 		cfg.FontWeight = def.FontWeight
 		cfg.FontItalic = def.FontItalic

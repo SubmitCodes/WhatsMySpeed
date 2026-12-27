@@ -602,3 +602,32 @@ func TestSupportPromptSchedulingAndPersistence(t *testing.T) {
 		t.Fatalf("LoadAndSyncStartup lost support prompt timestamps: got %+v want %+v", synced, afterChecked)
 	}
 }
+
+func TestHideTrayIconPersistenceAndSafetyGuard(t *testing.T) {
+	def := Default()
+	if def.HideTrayIcon {
+		t.Fatal("expected HideTrayIcon default to be false")
+	}
+
+	path := filepath.Join(t.TempDir(), "tray.json")
+	cfg := Default()
+	cfg.HideTrayIcon = true
+	if err := SaveTo(path, cfg); err != nil {
+		t.Fatalf("SaveTo failed: %v", err)
+	}
+	loaded, err := LoadFrom(path)
+	if err != nil {
+		t.Fatalf("LoadFrom failed: %v", err)
+	}
+	if !loaded.HideTrayIcon {
+		t.Fatal("expected HideTrayIcon=true to round-trip")
+	}
+
+	// Never allow both taskbar widget and tray icon to be hidden simultaneously.
+	cfg.DisplayMode = ModeHide
+	cfg.HideTrayIcon = true
+	norm := Normalize(cfg)
+	if norm.HideTrayIcon {
+		t.Fatal("expected Normalize to force HideTrayIcon=false when DisplayMode is ModeHide")
+	}
+}

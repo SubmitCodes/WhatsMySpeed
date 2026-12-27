@@ -5444,3 +5444,104 @@ func TestRegisterAndUnregisterAppRestart(t *testing.T) {
 	}
 	UnregisterAppRestart()
 }
+
+func TestHideTrayIconToggleAndContextMenu(t *testing.T) {
+	token, err := StartupGDIPlus()
+	if err != nil {
+		t.Fatalf("StartupGDIPlus failed: %v", err)
+	}
+	defer ShutdownGDIPlus(token)
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	app := NewApp(config.Default(), cfgPath, network.NewMonitor(), false)
+	sw := NewSettingsWindow(app)
+	sw.activeTab = tabCustomize
+	sw.setCustomizeAdvancedOpen(true, false)
+	sw.pageScroll[tabCustomize] = 220
+	sw.dpi = 96
+	sw.clientW = baseWindowW
+	sw.clientH = baseWindowH
+	defer sw.releaseDrawResources()
+
+	renderCustomize := func() bool {
+		sw.ensureDrawResources(96, false)
+		var gfx uintptr
+		if st, _, _ := procGdipGetImageGraphicsContext.Call(sw.gpBitmap, uintptr(unsafe.Pointer(&gfx))); st != 0 || gfx == 0 {
+			t.Fatalf("GdipGetImageGraphicsContext failed: %d", st)
+		}
+		sw.renderScene(gfx, baseWindowW, baseWindowH, 96, false)
+		_, _, _ = procGdipDeleteGraphics.Call(gfx)
+		for _, c := range sw.controls {
+			if c.action == actTrayIconToggle {
+				return true
+			}
+		}
+		return false
+	}
+
+	if !renderCustomize() {
+		t.Fatal("expected actTrayIconToggle control when Customize Advanced is open")
+	}
+
+	// Default: tray icon shown, checked in context menu, Advanced summary stays "Auto".
+	if app.cfg.HideTrayIcon {
+		t.Fatal("expected HideTrayIcon=false by default")
+	}
+	if got := formatAdvancedUnitSummary(app.cfg); got != "Auto" {
+		t.Fatalf("expected default Advanced summary Auto, got %q", got)
+	}
+	findTrayMenuItem := func(cfg config.Config) menuItemSpec {
+		for _, it := range buildContextMenuItems(cfg, true) {
+			if it.id == cmdToggleTrayIcon {
+				return it
+			}
+		}
+		t.Fatal("expected cmdToggleTrayIcon in context menu")
+		return menuItemSpec{}
+	}
+	if it := findTrayMenuItem(app.cfg); !it.checked || it.text != "Show Tray Icon" {
+		t.Fatalf("unexpected default tray menu item: %+v", it)
+	}
+
+	// Toggling actTrayIconToggle hides the tray icon and persists to disk.
+	sw.handleControlAction(&uiControl{action: actTrayIconToggle})
+	if !app.cfg.HideTrayIcon {
+		t.Fatal("expected HideTrayIcon=true after toggling actTrayIconToggle")
+	}
+	if got := formatAdvancedUnitSummary(app.cfg); got != "No Tray" {
+		t.Fatalf("expected Advanced summary 'No Tray', got %q", got)
+	}
+	if it := findTrayMenuItem(app.cfg); it.checked {
+		t.Fatal("expected Show Tray Icon menu item unchecked when HideTrayIcon=true")
+	}
+	loaded, err := config.LoadFrom(cfgPath)
+	if err != nil || !loaded.HideTrayIcon {
+		t.Fatalf("expected persisted HideTrayIcon=true, got %+v err=%v", loaded, err)
+	}
+	if tip := controlTooltipText(actTrayIconToggle, "", app.cfg, false, false); tip == "" {
+		t.Fatal("expected non-empty tooltip for actTrayIconToggle")
+	}
+
+	// Switching DisplayMode to ModeHide automatically restores the tray icon so the user is never stranded.
+	sw.handleControlAction(&uiControl{action: actModeHide})
+	if app.cfg.DisplayMode != config.ModeHide || app.cfg.HideTrayIcon {
+		t.Fatalf("expected ModeHide to force HideTrayIcon=false, got mode=%q hideTray=%v", app.cfg.DisplayMode, app.cfg.HideTrayIcon)
+	}
+	// Clicking actTrayIconToggle while speed is hidden must keep tray icon visible.
+	sw.handleControlAction(&uiControl{action: actTrayIconToggle})
+	if app.cfg.HideTrayIcon {
+		t.Fatal("expected actTrayIconToggle to be a no-op while DisplayMode is ModeHide")
+	}
+
+	// Confirming Customize reset restores HideTrayIcon to false.
+	sw.handleControlAction(&uiControl{action: actModeBoth})
+	sw.handleControlAction(&uiControl{action: actTrayIconToggle})
+	if !app.cfg.HideTrayIcon {
+		t.Fatal("expected HideTrayIcon=true before reset")
+	}
+	sw.requestConfirm(confirmResetCustom)
+	sw.handleControlAction(&uiControl{action: actConfirmYes})
+	if app.cfg.HideTrayIcon {
+		t.Fatal("expected confirmResetCustom to restore HideTrayIcon=false")
+	}
+}

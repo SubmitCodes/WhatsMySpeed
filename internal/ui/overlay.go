@@ -1030,7 +1030,7 @@ func (a *App) formatRate(bytesPerSec float64) network.FormattedSpeed {
 }
 
 func (a *App) updateTrayTooltip() {
-	if a.tray == nil {
+	if a.tray == nil || a.cfg.HideTrayIcon {
 		return
 	}
 	down := a.formatRate(a.currentSample.DownloadBytesPerSec)
@@ -1098,7 +1098,11 @@ func (a *App) refreshEnvironment(forceTrayReadd bool) {
 		a.rebuildDrawingResourcesWithColors(dpi, colors, tbWidth, tbHeight)
 	}
 	if a.tray != nil {
-		_ = a.tray.SyncIcon(dpi, colors, forceTrayReadd)
+		if a.cfg.HideTrayIcon {
+			a.tray.HideIcon()
+		} else {
+			_ = a.tray.SyncIcon(dpi, colors, forceTrayReadd)
+		}
 	}
 }
 
@@ -3030,6 +3034,12 @@ func (a *App) openContextMenu() {
 			_ = a.history.Flush()
 		}
 		next.HistoryEnabled = !next.HistoryEnabled
+	case cmdToggleTrayIcon:
+		if next.DisplayMode == config.ModeHide {
+			next.HideTrayIcon = false
+		} else {
+			next.HideTrayIcon = !next.HideTrayIcon
+		}
 	case cmdAutoStart:
 		next.StartWithWindows = !a.cfg.StartWithWindows
 	case cmdExit:
@@ -3212,6 +3222,13 @@ func (a *App) applyConfig(next config.Config, save bool) {
 	}
 	a.rebuildDrawingResourcesWithColors(a.currentDPI, colors, a.lastTaskbarWidth, a.lastTaskbarHeight)
 	a.hasPos = false
+	if a.tray != nil {
+		if a.cfg.HideTrayIcon {
+			a.tray.HideIcon()
+		} else {
+			_ = a.tray.SyncIcon(a.currentDPI, colors, false)
+		}
+	}
 	a.updateTrayTooltip()
 	a.renderAndPosition()
 	a.syncTooltipOnTick()

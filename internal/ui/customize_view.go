@@ -327,6 +327,9 @@ func formatAdvancedUnitSummary(cfg config.Config) string {
 	if cfg.NetworkAdapter != "" {
 		parts = append(parts, shortAdapterBadgeLabel(cfg))
 	}
+	if cfg.HideTrayIcon {
+		parts = append(parts, "No Tray")
+	}
 	if len(parts) == 0 {
 		return "Auto"
 	}
@@ -885,7 +888,7 @@ func (w *SettingsWindow) drawCustomizeScrollableContent(
 
 	// Card 1: Display, Layout, Label (Phosphor icon dropdown), Unit, collapsible Advanced options
 	advP := w.advancedAnimProgress()
-	advSubH := s(240)
+	advSubH := s(288)
 	advExtraH := int32(math.Round(float64(advSubH) * advP))
 	c1H := s(272) + advExtraH
 	drawCard(marginX, curY, cardW, c1H, s(16))
@@ -941,7 +944,8 @@ func (w *SettingsWindow) drawCustomizeScrollableContent(
 		cfg.SpeedDecimals != config.DecimalsAuto ||
 		cfg.NetworkAdapter != "" ||
 		config.NormalizeSampleRateSec(cfg.SampleRateSec) != config.DefaultSampleRateSec ||
-		config.NormalizeValueAnimation(cfg.ValueAnimation) != config.ValueAnimOff
+		config.NormalizeValueAnimation(cfg.ValueAnimation) != config.ValueAnimOff ||
+		cfg.HideTrayIcon
 	borderMix := advP
 	if advCustom && borderMix < 0.5 {
 		borderMix = 0.5
@@ -1174,6 +1178,42 @@ func (w *SettingsWindow) drawCustomizeScrollableContent(
 					X: float32(trigRect.Left + s(14)), Y: float32(trigRect.Top + trigDy), Width: maxATW, Height: float32(rowH),
 				})
 				_, _, _ = procGdipDeleteBrush.Call(bAT)
+			}
+			ry += rowStep
+			trayDisabled := cfg.DisplayMode == config.ModeHide
+			trayOn := !cfg.HideTrayIcon || trayDisabled
+			if bLbl, err := gpCreateSolidBrush(scaleARGBAlpha(pal.textMuted, advP)); err == nil {
+				gpDrawString(gfx, w.fontSmall, fmtNear, bLbl, fitTextToWidth(gfx, w.fontSmall, fmtTypo, "Tray Icon", float32(labelColW-s(4))), gpRectF{
+					X: float32(marginX + s(16)), Y: float32(ry), Width: float32(labelColW - s(4)), Height: float32(rowH),
+				})
+				_, _, _ = procGdipDeleteBrush.Call(bLbl)
+			}
+			swW, swH, _ := toggleSwitchGeometry(dpi)
+			swX := ctrlX
+			swY := ry + (rowH-swH)/2
+			if w.customizeAdvancedOpen {
+				w.appendControlInView(uiControl{
+					action:   actTrayIconToggle,
+					bounds:   rect{Left: swX, Top: ry, Right: ctrlX + ctrlW, Bottom: ry + rowH},
+					isSwitch: true,
+					selected: trayOn,
+				}, &subClip)
+			}
+			w.drawToggleSwitch(gfx, pal, dpi, swX, swY, trayOn, !trayDisabled && w.hoveredAct == actTrayIconToggle, w.traySwitchAnim.animating, w.traySwitchAnim.pos, bCyan, bPillHover, bSwitchOff, bKnob)
+			trayStateTxt := "On (Shown in system tray)"
+			trayTxtCol := pal.textPrimary
+			if trayDisabled {
+				trayStateTxt = "On (Required while hidden)"
+				trayTxtCol = pal.textMuted
+			} else if !trayOn {
+				trayStateTxt = "Off (Right-click widget for menu)"
+			}
+			if bTT, err := gpCreateSolidBrush(scaleARGBAlpha(trayTxtCol, advP)); err == nil {
+				maxTTW := float32(ctrlW - swW - s(14))
+				gpDrawString(gfx, w.fontSmall, fmtNear, bTT, fitTextToWidth(gfx, w.fontSmall, fmtTypo, trayStateTxt, maxTTW), gpRectF{
+					X: float32(swX + swW + s(12)), Y: float32(ry), Width: maxTTW, Height: float32(rowH),
+				})
+				_, _, _ = procGdipDeleteBrush.Call(bTT)
 			}
 			gpSetClipRect(gfx, scrollClip)
 		}
