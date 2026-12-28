@@ -19,13 +19,15 @@ import (
 const (
 	hostClassName     = "WhatsMySpeedHostWindow"
 	overlayClassName  = "WhatsMySpeedOverlayWindow"
-	timerSampleID     = 1
-	timerZOrderID     = 2
-	timerReassertID   = 3
-	timerValueFadeID  = 5
-	zOrderIntervalMs  = 200
-	reassertDelayMs  = 50
-	valueFadeTickMs  = 10
+	timerSampleID      = 1
+	timerZOrderID      = 2
+	timerReassertID    = 3
+	timerValueFadeID   = 5
+	timerWakeRecoverID = 6
+	zOrderIntervalMs   = 200
+	reassertDelayMs    = 50
+	valueFadeTickMs    = 10
+	wakeRecoverDelayMs = 2500
 )
 
 func valueAnimDuration(anim config.ValueAnimation) time.Duration {
@@ -298,6 +300,7 @@ func (a *App) Run() error {
 	defer procKillTimer.Call(a.hostHWND, timerReassertID)
 	defer procKillTimer.Call(a.hostHWND, timerTooltipID)
 	defer procKillTimer.Call(a.hostHWND, timerValueFadeID)
+	defer procKillTimer.Call(a.hostHWND, timerWakeRecoverID)
 
 	var m msg
 	for {
@@ -445,6 +448,16 @@ func (a *App) handleMessage(hwnd uintptr, message uint32, wParam, lParam uintptr
 			a.syncPositionAndZOrder()
 		case timerValueFadeID:
 			a.onValueFadeTick()
+		case timerWakeRecoverID:
+			if a.hostHWND != 0 {
+				_, _, _ = procKillTimer.Call(a.hostHWND, timerWakeRecoverID)
+			}
+			a.refreshEnvironment(true)
+			if a.taskbarHWND != 0 && !a.lastTaskbarRect.Empty() {
+				globalTrayProbe.Trigger(a.taskbarHWND, a.lastTaskbarRect, a.currentDPI, 0)
+			}
+			a.updateTrayTooltip()
+			a.renderAndPosition()
 		case timerTooltipID:
 			_, _, _ = procKillTimer.Call(a.hostHWND, timerTooltipID)
 			a.tooltipTimerOn = false
@@ -625,6 +638,9 @@ func (a *App) handleMessage(hwnd uintptr, message uint32, wParam, lParam uintptr
 
 	case wmPowerBroadcast:
 		if wParam == pbtApmSuspend {
+			if a.hostHWND != 0 {
+				_, _, _ = procKillTimer.Call(a.hostHWND, timerWakeRecoverID)
+			}
 			a.stopValueFade()
 			a.monitor.Reset()
 			a.currentSample = network.SpeedSample{Timestamp: time.Now()}
@@ -650,6 +666,9 @@ func (a *App) handleMessage(hwnd uintptr, message uint32, wParam, lParam uintptr
 			}
 			a.updateTrayTooltip()
 			a.renderAndPosition()
+			if a.hostHWND != 0 {
+				_, _, _ = procSetTimer.Call(a.hostHWND, timerWakeRecoverID, wakeRecoverDelayMs, 0)
+			}
 		}
 		return 1
 
@@ -659,6 +678,9 @@ func (a *App) handleMessage(hwnd uintptr, message uint32, wParam, lParam uintptr
 	case wmEndSession:
 		if wParam != 0 {
 			a.userClosing = true
+			if a.hostHWND != 0 {
+				_, _, _ = procKillTimer.Call(a.hostHWND, timerWakeRecoverID)
+			}
 			globalTrayProbe.Stop()
 			a.uninstallWinEventHooks()
 			if a.settings != nil {
@@ -681,6 +703,10 @@ func (a *App) handleMessage(hwnd uintptr, message uint32, wParam, lParam uintptr
 
 	case wmClose:
 		a.userClosing = true
+		UnregisterAppRestart()
+		if a.hostHWND != 0 {
+			_, _, _ = procKillTimer.Call(a.hostHWND, timerWakeRecoverID)
+		}
 		if a.settings != nil {
 			a.settings.CancelSpeedTest()
 		}

@@ -242,6 +242,8 @@ var (
 
 	procGetModuleHandleW              = modKernel32.NewProc("GetModuleHandleW")
 	procRtlMoveMemory                 = modKernel32.NewProc("RtlMoveMemory")
+	procRegisterApplicationRestart    = modKernel32.NewProc("RegisterApplicationRestart")
+	procUnregisterApplicationRestart  = modKernel32.NewProc("UnregisterApplicationRestart")
 	procSetProcessDpiAwarenessContext = modUser32.NewProc("SetProcessDpiAwarenessContext")
 	procSetProcessDPIAware            = modUser32.NewProc("SetProcessDPIAware")
 	procRegisterClassExW              = modUser32.NewProc("RegisterClassExW")
@@ -950,6 +952,31 @@ func setWindowImmersiveDarkMode(hwnd uintptr, dark bool) bool {
 	}
 	hr, _, _ := procDwmSetWindowAttribute.Call(hwnd, dwmwaUseImmersiveDarkModeBefore20H1, uintptr(unsafe.Pointer(&darkVal)), 4)
 	return hr == 0
+}
+
+// RegisterAppRestart registers cmdLine with Windows Restart Manager so updates, patches,
+// or unexpected crashes relaunch WhatsMySpeed quietly in the taskbar/tray.
+func RegisterAppRestart(cmdLine string) error {
+	if procRegisterApplicationRestart.Find() != nil {
+		return nil
+	}
+	ptr, err := windows.UTF16PtrFromString(cmdLine)
+	if err != nil {
+		return err
+	}
+	hr, _, _ := procRegisterApplicationRestart.Call(uintptr(unsafe.Pointer(ptr)), 0)
+	if int32(hr) < 0 {
+		return fmt.Errorf("RegisterApplicationRestart failed: HRESULT 0x%08x", uint32(hr))
+	}
+	return nil
+}
+
+// UnregisterAppRestart removes the Restart Manager registration on intentional user exit.
+func UnregisterAppRestart() {
+	if procUnregisterApplicationRestart.Find() != nil {
+		return
+	}
+	_, _, _ = procUnregisterApplicationRestart.Call()
 }
 
 func getWindowVisibleBounds(hwnd uintptr) (rect, bool) {
