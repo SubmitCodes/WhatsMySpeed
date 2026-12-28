@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.2.1 (December 28, 2026)
+
+- Fixed a rare image decoding crash (`0xc0000005`) that could close the app during icon or logo redraws.
+- Fixed system tray icon recovery after waking from sleep so the tooltip keeps updating reliably.
+- Added a delayed wake recovery check so the taskbar widget and tray stay synced after display drivers or Explorer settle.
+- Added Windows Restart Manager support (`--tray`) so updates, patches, or unexpected crashes can relaunch WhatsMySpeed quietly in the tray.
+- Added a local, size-capped `crash.log` (created only if a panic occurs) to make rare crashes easier to diagnose.
+
 ## v2.2.0 (December 24, 2026)
 
 - Added **Network Adapter** selection under **Customize -> Unit -> Advanced** so you can monitor all active connections (Auto) or pick a specific adapter.
