@@ -7,6 +7,7 @@ import (
 	"os"
 	"runtime/debug"
 	"strings"
+	"time"
 	"unsafe"
 
 	"github.com/WhatsMySpeed/WhatsMySpeed/internal/config"
@@ -54,13 +55,43 @@ func startsInTray(args []string) bool {
 	return false
 }
 
+func acquireSingleInstanceWithRetry(maxWait time.Duration) (windows.Handle, bool) {
+	deadline := time.Now().Add(maxWait)
+	for {
+		if h, ok := acquireSingleInstance(); ok {
+			return h, true
+		}
+		if time.Now().After(deadline) {
+			return 0, false
+		}
+		time.Sleep(150 * time.Millisecond)
+	}
+}
+
 func main() {
+	defer func() {
+		if r := recover(); r != nil {
+			config.LogRecoveredPanic("main", r)
+			os.Exit(2)
+		}
+	}()
+
 	// Keep Go's background heap tighter without imposing a hard cap that could thrash during speed tests.
 	debug.SetGCPercent(50)
 
-	openOnLaunch := !startsInTray(os.Args[1:]) && !config.IsPackagedStartupLaunch()
+	trayLaunch := startsInTray(os.Args[1:])
+	openOnLaunch := !trayLaunch && !config.IsPackagedStartupLaunch()
 
-	mutex, ok := acquireSingleInstance()
+	var (
+		mutex windows.Handle
+		ok    bool
+	)
+	if trayLaunch {
+		// Brief grace window when Windows Restart Manager relaunches right as the old process exits.
+		mutex, ok = acquireSingleInstanceWithRetry(1500 * time.Millisecond)
+	} else {
+		mutex, ok = acquireSingleInstance()
+	}
 	if !ok {
 		ui.ActivateExistingInstance()
 		return
@@ -68,6 +99,8 @@ func main() {
 	if mutex != 0 {
 		defer windows.CloseHandle(mutex)
 	}
+
+	_ = ui.RegisterAppRestart(config.AutoStartArg)
 
 	cfgPath, _ := config.ConfigPath()
 	cfg, _ := config.LoadAndSyncStartup(cfgPath)

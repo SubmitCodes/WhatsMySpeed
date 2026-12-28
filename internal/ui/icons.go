@@ -8,6 +8,7 @@ import (
 	"image/draw"
 	"image/png"
 	"math"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -797,6 +798,9 @@ func CreateSizedHICON(assetPath string, width, height int32, argb uint32) (uintp
 // DecodePNGToBitmap decodes a PNG image and scales it using high-quality bicubic filtering
 // into a 32bppPARGB GDI+ bitmap of size width x height.
 func DecodePNGToBitmap(pngData []byte, width, height int32) (uintptr, []byte, error) {
+	if width <= 0 || height <= 0 {
+		return 0, nil, fmt.Errorf("invalid bitmap size %dx%d", width, height)
+	}
 	img, err := png.Decode(bytes.NewReader(pngData))
 	if err != nil {
 		return 0, nil, fmt.Errorf("decode PNG icon: %w", err)
@@ -808,8 +812,21 @@ func DecodePNGToBitmap(pngData []byte, width, height int32) (uintptr, []byte, er
 		return 0, nil, fmt.Errorf("empty PNG image")
 	}
 
+	// Allocate leading/trailing guard rows around the Scan0 buffer so GDI+'s bicubic
+	// SIMD sampler cannot read past an unmapped page boundary, and pin it with
+	// runtime.KeepAlive until GDI+ finishes reading.
+	stride := srcW * 4
+	guard := stride * 2
+	if guard < 64 {
+		guard = 64
+	}
+	backed := make([]byte, guard+stride*srcH+guard)
+	rgba := &image.RGBA{
+		Pix:    backed[guard : guard+stride*srcH],
+		Stride: stride,
+		Rect:   image.Rect(0, 0, srcW, srcH),
+	}
 	// Convert to premultiplied RGBA, then swizzle RGBA -> BGRA in place for GDI+ 32bppPARGB.
-	rgba := image.NewRGBA(image.Rect(0, 0, srcW, srcH))
 	draw.Draw(rgba, rgba.Bounds(), img, bounds.Min, draw.Src)
 	for i := 0; i < len(rgba.Pix); i += 4 {
 		rgba.Pix[i+0], rgba.Pix[i+2] = rgba.Pix[i+2], rgba.Pix[i+0]
@@ -819,15 +836,15 @@ func DecodePNGToBitmap(pngData []byte, width, height int32) (uintptr, []byte, er
 	st, _, _ := procGdipCreateBitmapFromScan0.Call(
 		uintptr(srcW),
 		uintptr(srcH),
-		uintptr(srcW*4),
+		uintptr(stride),
 		gpPixelFormat32bppPARGB,
 		uintptr(unsafe.Pointer(&rgba.Pix[0])),
 		uintptr(unsafe.Pointer(&srcBmp)),
 	)
 	if st != 0 || srcBmp == 0 {
+		runtime.KeepAlive(backed)
 		return 0, nil, fmt.Errorf("GdipCreateBitmapFromScan0(src) failed with status %d", st)
 	}
-	defer procGdipDisposeImage.Call(srcBmp)
 
 	dstBuf := make([]byte, int(width)*int(height)*4)
 	var dstBmp uintptr
@@ -840,6 +857,8 @@ func DecodePNGToBitmap(pngData []byte, width, height int32) (uintptr, []byte, er
 		uintptr(unsafe.Pointer(&dstBmp)),
 	)
 	if st != 0 || dstBmp == 0 {
+		_, _, _ = procGdipDisposeImage.Call(srcBmp)
+		runtime.KeepAlive(backed)
 		return 0, nil, fmt.Errorf("GdipCreateBitmapFromScan0(dst) failed with status %d", st)
 	}
 
@@ -847,15 +866,20 @@ func DecodePNGToBitmap(pngData []byte, width, height int32) (uintptr, []byte, er
 	st, _, _ = procGdipGetImageGraphicsContext.Call(dstBmp, uintptr(unsafe.Pointer(&gfx)))
 	if st != 0 || gfx == 0 {
 		_, _, _ = procGdipDisposeImage.Call(dstBmp)
+		_, _, _ = procGdipDisposeImage.Call(srcBmp)
+		runtime.KeepAlive(backed)
+		runtime.KeepAlive(dstBuf)
 		return 0, nil, fmt.Errorf("GdipGetImageGraphicsContext failed with status %d", st)
 	}
-	defer procGdipDeleteGraphics.Call(gfx)
 
 	_, _, _ = procGdipGraphicsClear.Call(gfx, 0x00000000)
 	_, _, _ = procGdipSetSmoothingMode.Call(gfx, gpSmoothingModeHighQuality)
 	_, _, _ = procGdipSetInterpolationMode.Call(gfx, gpInterpolationModeHighQualityBicubic)
 	_, _, _ = procGdipDrawImageRectI.Call(gfx, srcBmp, 0, 0, uintptr(width), uintptr(height))
-	_ = rgba.Pix
+	_, _, _ = procGdipDeleteGraphics.Call(gfx)
+	_, _, _ = procGdipDisposeImage.Call(srcBmp)
+	runtime.KeepAlive(backed)
+	runtime.KeepAlive(dstBuf)
 	return dstBmp, dstBuf, nil
 }
 
@@ -866,11 +890,11 @@ func CreatePNGHICON(pngData []byte, width, height int32) (uintptr, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer procGdipDisposeImage.Call(gpBitmap)
-	_ = buf
 
 	var hIcon uintptr
 	st, _, _ := procGdipCreateHICONFromBitmap.Call(gpBitmap, uintptr(unsafe.Pointer(&hIcon)))
+	_, _, _ = procGdipDisposeImage.Call(gpBitmap)
+	runtime.KeepAlive(buf)
 	if st != 0 || hIcon == 0 {
 		return 0, fmt.Errorf("GdipCreateHICONFromBitmap(PNG) failed with status %d", st)
 	}

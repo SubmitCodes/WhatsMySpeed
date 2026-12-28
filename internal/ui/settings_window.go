@@ -2838,6 +2838,18 @@ func (w *SettingsWindow) startSpeedTest() {
 	w.invalidate()
 
 	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				config.LogRecoveredPanic("speedtest", r)
+				w.stMu.Lock()
+				w.stRunning = false
+				w.stCancel = nil
+				w.stMu.Unlock()
+				if w.hwnd != 0 {
+					_, _, _ = procPostMessageW.Call(w.hwnd, wmSpeedTestUpdate, 0, 0)
+				}
+			}
+		}()
 		res := speedtest.Run(ctx, speedtest.DefaultOptions(), func(p speedtest.Progress) {
 			w.stMu.Lock()
 			w.stProgress = p

@@ -8,6 +8,7 @@ import (
 	"time"
 	"unsafe"
 
+	"github.com/WhatsMySpeed/WhatsMySpeed/internal/config"
 	"golang.org/x/sys/windows"
 )
 
@@ -357,6 +358,11 @@ func (p *trayProbeCache) Snapshot(taskbarHWND uintptr, tb rect) (rect, bool) {
 }
 
 func (p *trayProbeCache) workerLoop(stopCh <-chan struct{}, wakeCh <-chan struct{}) {
+	defer func() {
+		if r := recover(); r != nil {
+			config.LogRecoveredPanic("uia_tray", r)
+		}
+	}()
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 

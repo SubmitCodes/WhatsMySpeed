@@ -135,6 +135,17 @@ func (w *SettingsWindow) startUpdateCheck() {
 	w.invalidate()
 
 	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				config.LogRecoveredPanic("update_check", r)
+				w.updMu.Lock()
+				w.updState = updError
+				w.updMu.Unlock()
+				if w.hwnd != 0 {
+					_, _, _ = procPostMessageW.Call(w.hwnd, wmUpdateCheckDone, 0, 0)
+				}
+			}
+		}()
 		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		defer cancel()
 

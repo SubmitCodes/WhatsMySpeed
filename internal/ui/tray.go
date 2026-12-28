@@ -92,6 +92,11 @@ func (t *TrayManager) buildNID(flags uint32, tip string) notifyIconDataW {
 	return nid
 }
 
+var shellNotifyIconCall = func(msg uint32, nid *notifyIconDataW) bool {
+	ok, _, _ := procShellNotifyIconW.Call(uintptr(msg), uintptr(unsafe.Pointer(nid)))
+	return ok != 0
+}
+
 // SyncIcon ensures the system tray icon is registered and sized for the current DPI.
 func (t *TrayManager) SyncIcon(dpi uint32, colors ThemeColors, forceReadd bool) error {
 	needNewIcon := t.hIcon == 0 || t.dpi != dpi || t.isLight != colors.IsLight || t.trayARGB != colors.TrayIconARGB
@@ -119,19 +124,22 @@ func (t *TrayManager) SyncIcon(dpi uint32, colors ThemeColors, forceReadd bool) 
 			tip = config.AppName
 		}
 		nid := t.buildNID(nifMessage|nifIcon|nifTip, tip)
-		ok, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
-		t.added = ok != 0
+		added := shellNotifyIconCall(nimAdd, &nid)
+		if !added {
+			// On resume from sleep without an Explorer restart, the icon is already registered,
+			// so NIM_ADD returns FALSE; fall back to NIM_MODIFY to keep icon and tooltip healthy.
+			added = shellNotifyIconCall(nimModify, &nid)
+		}
+		t.added = added
 	} else if needNewIcon {
 		nid := t.buildNID(nifIcon, "")
-		ok, _, _ := procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
-		if ok == 0 {
+		if !shellNotifyIconCall(nimModify, &nid) {
 			tip := t.lastTip
 			if tip == "" {
 				tip = config.AppName
 			}
 			addNid := t.buildNID(nifMessage|nifIcon|nifTip, tip)
-			addOK, _, _ := procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&addNid)))
-			t.added = addOK != 0
+			t.added = shellNotifyIconCall(nimAdd, &addNid)
 		}
 	}
 
@@ -147,8 +155,7 @@ func (t *TrayManager) UpdateTooltip(tip string) {
 		return
 	}
 	nid := t.buildNID(nifTip, tip)
-	ok, _, _ := procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
-	if ok != 0 {
+	if shellNotifyIconCall(nimModify, &nid) {
 		t.lastTip = tip
 		return
 	}
@@ -167,7 +174,7 @@ func (t *TrayManager) Remove() {
 	t.DismissMenu()
 	if t.added {
 		nid := t.buildNID(0, "")
-		_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
+		_ = shellNotifyIconCall(nimDelete, &nid)
 		t.added = false
 	}
 	if t.hIcon != 0 {

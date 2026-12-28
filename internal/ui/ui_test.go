@@ -5279,3 +5279,168 @@ func TestSupportPromptModalBehaviorAndPreviews(t *testing.T) {
 		t.Fatalf("startSpeedTest path must not modify due next_at: got %d want %d", app.cfg.SupportPromptNextAt, dueNext)
 	}
 }
+
+func TestTraySyncIconWakeFallback(t *testing.T) {
+	token, err := StartupGDIPlus()
+	if err != nil {
+		t.Fatalf("StartupGDIPlus failed: %v", err)
+	}
+	defer ShutdownGDIPlus(token)
+
+	origNotify := shellNotifyIconCall
+	defer func() { shellNotifyIconCall = origNotify }()
+
+	var calls []uint32
+	var addOK, modOK bool
+	shellNotifyIconCall = func(msg uint32, nid *notifyIconDataW) bool {
+		calls = append(calls, msg)
+		switch msg {
+		case nimAdd:
+			return addOK
+		case nimModify:
+			return modOK
+		case nimDelete:
+			return true
+		default:
+			return false
+		}
+	}
+
+	tray := NewTrayManager(0)
+	defer tray.Remove()
+	colors := ColorsForTheme(false)
+
+	// 1. Fresh add succeeds on NIM_ADD.
+	addOK, modOK = true, true
+	if err := tray.SyncIcon(96, colors, false); err != nil {
+		t.Fatalf("SyncIcon initial failed: %v", err)
+	}
+	if !tray.added || len(calls) != 1 || calls[0] != nimAdd {
+		t.Fatalf("unexpected initial SyncIcon state: added=%v calls=%v", tray.added, calls)
+	}
+
+	// 2. Wake without Explorer restart: NIM_ADD fails for existing icon, falls back to NIM_MODIFY.
+	calls = nil
+	addOK, modOK = false, true
+	if err := tray.SyncIcon(96, colors, true); err != nil {
+		t.Fatalf("SyncIcon wake fallback failed: %v", err)
+	}
+	if !tray.added || len(calls) != 2 || calls[0] != nimAdd || calls[1] != nimModify {
+		t.Fatalf("expected NIM_ADD -> NIM_MODIFY fallback keeping added=true, got added=%v calls=%v", tray.added, calls)
+	}
+
+	// 3. Tooltip update continues working after wake fallback.
+	calls = nil
+	tray.UpdateTooltip("WhatsMySpeed\n10 MB/s")
+	if len(calls) != 1 || calls[0] != nimModify || tray.lastTip != "WhatsMySpeed\n10 MB/s" {
+		t.Fatalf("expected UpdateTooltip to succeed after wake fallback, calls=%v lastTip=%q", calls, tray.lastTip)
+	}
+
+	// 4. Both NIM_ADD and NIM_MODIFY fail (Explorer unavailable): added flips false so next tick retries.
+	calls = nil
+	addOK, modOK = false, false
+	if err := tray.SyncIcon(96, colors, true); err != nil {
+		t.Fatalf("SyncIcon unavailable failed: %v", err)
+	}
+	if tray.added || len(calls) != 2 || calls[0] != nimAdd || calls[1] != nimModify {
+		t.Fatalf("expected added=false after both calls fail, got added=%v calls=%v", tray.added, calls)
+	}
+}
+
+func TestOverlayLifecycleSleepWakeAndExplorerRestart(t *testing.T) {
+	token, err := StartupGDIPlus()
+	if err != nil {
+		t.Fatalf("StartupGDIPlus failed: %v", err)
+	}
+	defer ShutdownGDIPlus(token)
+
+	origNotify := shellNotifyIconCall
+	defer func() { shellNotifyIconCall = origNotify }()
+
+	var notifyCalls []uint32
+	shellNotifyIconCall = func(msg uint32, _ *notifyIconDataW) bool {
+		notifyCalls = append(notifyCalls, msg)
+		return msg != nimAdd // simulate already-registered icon across sleep/wake
+	}
+
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	cfg := config.Default()
+	// Keep the test isolated from the user's live Shell_TrayWnd (avoid cross-thread SetParent/SetWindowPos).
+	cfg.DisplayMode = config.ModeHide
+	app := NewApp(cfg, cfgPath, network.NewMonitor(), false)
+	app.fontFamily = ResolveTaskbarFontName()
+	app.tray = NewTrayManager(0)
+	app.tray.added = true
+	app.wmTaskbarCreated = 0xC123
+	defer app.tray.Remove()
+	defer app.releaseRenderResources()
+
+	// 1. PBT_APMSUSPEND resets sample and returns 1.
+	app.currentSample = network.SpeedSample{DownloadBytesPerSec: 5_000_000, Timestamp: time.Now()}
+	if ret := app.handleMessage(0, wmPowerBroadcast, pbtApmSuspend, 0); ret != 1 {
+		t.Fatalf("PBT_APMSUSPEND returned %d, want 1", ret)
+	}
+	if app.currentSample.DownloadBytesPerSec != 0 || app.userClosing {
+		t.Fatalf("unexpected state after suspend: sample=%+v userClosing=%v", app.currentSample, app.userClosing)
+	}
+
+	// 2. PBT_APMRESUMEAUTOMATIC preserves tray (via NIM_MODIFY fallback) and returns 1.
+	notifyCalls = nil
+	if ret := app.handleMessage(0, wmPowerBroadcast, pbtApmResumeAutomatic, 0); ret != 1 {
+		t.Fatalf("PBT_APMRESUMEAUTOMATIC returned %d, want 1", ret)
+	}
+	if !app.tray.added || len(notifyCalls) < 2 || notifyCalls[0] != nimAdd || notifyCalls[1] != nimModify {
+		t.Fatalf("expected tray NIM_ADD -> NIM_MODIFY fallback on resume, added=%v calls=%v", app.tray.added, notifyCalls)
+	}
+
+	// 3. Delayed wake recovery timer refreshes cleanly without exiting.
+	notifyCalls = nil
+	if ret := app.handleMessage(0, wmTimer, timerWakeRecoverID, 0); ret != 0 {
+		t.Fatalf("timerWakeRecoverID returned %d, want 0", ret)
+	}
+	if !app.tray.added || app.userClosing {
+		t.Fatalf("unexpected state after wake recovery timer: added=%v userClosing=%v", app.tray.added, app.userClosing)
+	}
+
+	// 4. TaskbarCreated refreshes environment and tray without exiting.
+	if ret := app.handleMessage(0, app.wmTaskbarCreated, 0, 0); ret != 0 {
+		t.Fatalf("TaskbarCreated returned %d, want 0", ret)
+	}
+	if !app.tray.added || app.userClosing {
+		t.Fatalf("unexpected state after TaskbarCreated: added=%v userClosing=%v", app.tray.added, app.userClosing)
+	}
+
+	// 5. Explorer destroying child overlay HWND must NOT exit app when !userClosing.
+	if app.hwnd != 0 {
+		_, _, _ = procDestroyWindow.Call(app.hwnd)
+		app.hwnd = 0
+	}
+	const fakeOverlayHWND uintptr = 0x12345
+	app.hwnd = fakeOverlayHWND
+	app.attachedParent = 0x999
+	app.isVisible = true
+	app.hasPos = true
+	app.trackingLeave = true
+	if ret := app.handleMessage(fakeOverlayHWND, wmDestroy, 0, 0); ret != 0 {
+		t.Fatalf("wmDestroy(child) returned %d, want 0", ret)
+	}
+	if app.hwnd != 0 || app.attachedParent != 0 || app.isVisible || app.hasPos || app.trackingLeave || app.userClosing {
+		t.Fatalf("unexpected state after child wmDestroy: hwnd=%x parent=%x vis=%v pos=%v track=%v closing=%v",
+			app.hwnd, app.attachedParent, app.isVisible, app.hasPos, app.trackingLeave, app.userClosing)
+	}
+
+	// 6. wmEndSession with wParam=1 (e.g., ENDSESSION_CLOSEAPP) cleans up gracefully without panicking.
+	if ret := app.handleMessage(0, wmEndSession, 1, 1); ret != 0 {
+		t.Fatalf("wmEndSession returned %d, want 0", ret)
+	}
+	if !app.userClosing {
+		t.Fatal("expected userClosing=true after wmEndSession")
+	}
+}
+
+func TestRegisterAndUnregisterAppRestart(t *testing.T) {
+	if err := RegisterAppRestart(config.AutoStartArg); err != nil {
+		t.Fatalf("RegisterAppRestart failed: %v", err)
+	}
+	UnregisterAppRestart()
+}
