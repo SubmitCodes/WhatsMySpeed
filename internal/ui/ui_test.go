@@ -5444,3 +5444,117 @@ func TestRegisterAndUnregisterAppRestart(t *testing.T) {
 	}
 	UnregisterAppRestart()
 }
+
+func TestStartAllBackTaskbarCompatibility(t *testing.T) {
+	tb := rect{Left: 0, Top: 2080, Right: 3840, Bottom: 2160}
+	dpi := uint32(192)
+
+	// StartAllBack tray buttons on the tray half belong to the tray; Start-side buttons do not.
+	sibChevron := rect{Left: 3414, Top: 2080, Right: 3462, Bottom: 2160}
+	if !isWin32TrayDescendant("SIBTrayButton", sibChevron, tb, dpi, false) {
+		t.Fatal("expected tray-side SIBTrayButton to match Win32 tray descendant")
+	}
+	sibLeftBtn := rect{Left: 96, Top: 2080, Right: 144, Bottom: 2160}
+	if isWin32TrayDescendant("SIBTrayButton", sibLeftBtn, tb, dpi, false) {
+		t.Fatal("expected left-side SIBTrayButton not to expand tray rect")
+	}
+	if !isStartSideChromeObstacle("Shell_TrayWnd", "SIBTrayButton", sibLeftBtn, tb, dpi, false) {
+		t.Fatal("expected left-side SIBTrayButton to be classified as Start-side obstacle")
+	}
+	startBtn := rect{Left: 0, Top: 2080, Right: 88, Bottom: 2160}
+	if !isStartSideChromeObstacle("Shell_TrayWnd", "Start", startBtn, tb, dpi, false) {
+		t.Fatal("expected Start button to be classified as Start-side obstacle")
+	}
+	// Centered StartAllBack Start button must not push PositionLeft toward pinned icons.
+	centeredStart := rect{Left: 1800, Top: 2080, Right: 1888, Bottom: 2160}
+	if isStartSideChromeObstacle("Shell_TrayWnd", "Start", centeredStart, tb, dpi, false) {
+		t.Fatal("expected centered Start button not to be classified as left-edge obstacle")
+	}
+	// RTL Start button sits on the right half; vertical Start button sits on the top half.
+	rtlStart := rect{Left: 3752, Top: 2080, Right: 3840, Bottom: 2160}
+	if !isStartSideChromeObstacle("Shell_TrayWnd", "Start", rtlStart, tb, dpi, true) {
+		t.Fatal("expected RTL Start button on right half to be classified as Start-side obstacle")
+	}
+	vtb := rect{Left: 0, Top: 0, Right: 80, Bottom: 2160}
+	vStart := rect{Left: 0, Top: 0, Right: 80, Bottom: 80}
+	if !isStartSideChromeObstacle("Shell_TrayWnd", "Start", vStart, vtb, dpi, false) {
+		t.Fatal("expected vertical Start button on top half to be classified as Start-side obstacle")
+	}
+	vSibTray := rect{Left: 0, Top: 1900, Right: 80, Bottom: 1948}
+	if !isWin32TrayDescendant("SIBTrayButton", vSibTray, vtb, dpi, false) {
+		t.Fatal("expected lower-half vertical SIBTrayButton to match Win32 tray descendant")
+	}
+
+	// StartAllBack translucent backdrop & classic Start menu must be excluded as taskbar chrome.
+	if !isTaskbarChromeClass("SIBTranslucentLayer") {
+		t.Fatal("expected SIBTranslucentLayer to be recognized as taskbar chrome")
+	}
+	if !isTaskbarChromeClass("DV2ControlHost") {
+		t.Fatal("expected DV2ControlHost to be recognized as taskbar chrome")
+	}
+
+	// In-process ReBarWindow32 DeskBands (e.g., EverythingToolbar WPF host, Links/Quick Launch)
+	// must be detected as obstacles while MSTaskSwWClass is ignored.
+	everythingBand := rect{Left: 3042, Top: 2080, Right: 3414, Bottom: 2160}
+	if !isReBarDeskBandChild("ReBarWindow32", "HwndWrapper[DefaultDomain;;4a3603d3]", everythingBand, tb, dpi) {
+		t.Fatal("expected EverythingToolbar DeskBand child of ReBarWindow32 to be detected as obstacle")
+	}
+	if !isReBarDeskBandChild("ReBarWindow32", "ToolbarWindow32", rect{Left: 96, Top: 2080, Right: 360, Bottom: 2160}, tb, dpi) {
+		t.Fatal("expected ToolbarWindow32 child of ReBarWindow32 (Quick Launch) to be detected as obstacle")
+	}
+	if isReBarDeskBandChild("ReBarWindow32", "MSTaskSwWClass", rect{Left: 90, Top: 2080, Right: 3036, Bottom: 2160}, tb, dpi) {
+		t.Fatal("expected MSTaskSwWClass never to be treated as DeskBand obstacle")
+	}
+	if isReBarDeskBandChild("ReBarWindow32", "Address Band Root", rect{Left: 96, Top: 2080, Right: 480, Bottom: 2160}, tb, dpi) {
+		t.Fatal("expected Address Band Root container not to be treated as DeskBand obstacle")
+	}
+	if isReBarDeskBandChild("ReBarWindow32", "HwndWrapper[WideContainer]", rect{Left: 100, Top: 2080, Right: 1400, Bottom: 2160}, tb, dpi) {
+		t.Fatal("expected overly wide ReBarWindow32 child (> 480dp) not to be treated as DeskBand obstacle")
+	}
+	if isReBarDeskBandChild("Shell_TrayWnd", "HwndWrapper[DefaultDomain;;4a3603d3]", everythingBand, tb, dpi) {
+		t.Fatal("expected non-ReBarWindow32 parent to return false from isReBarDeskBandChild")
+	}
+
+	// Overlay must dock cleanly to the left of EverythingToolbar in NearTray mode
+	// and to the right of Start in Left mode.
+	info := TaskbarInfo{
+		Valid:             true,
+		TaskbarRect:       tb,
+		TrayRect:          rect{Left: 3414, Top: 2080, Right: 3840, Bottom: 2160},
+		ThirdPartyWidgets: []rect{everythingBand, startBtn},
+		MonitorRect:       rect{Left: 0, Top: 0, Right: 3840, Bottom: 2160},
+		DPI:               dpi,
+	}
+	nx, _, nVis := ComputeOverlayBoundsWithConfig(info, 210, 68, config.Default())
+	if !nVis || nx+210 > everythingBand.Left-scaleDPIInt(4, dpi) {
+		t.Fatalf("expected NearTray placement clear of EverythingToolbar (<= %d), got x=%d right=%d",
+			everythingBand.Left-scaleDPIInt(4, dpi), nx, nx+210)
+	}
+	leftCfg := config.Default()
+	leftCfg.WidgetPosition = config.PositionLeft
+	lx, _, lVis := ComputeOverlayBoundsWithConfig(info, 210, 68, leftCfg)
+	if !lVis || lx < startBtn.Right+scaleDPIInt(4, dpi) {
+		t.Fatalf("expected PositionLeft clear of Start button (>= %d), got lx=%d",
+			startBtn.Right+scaleDPIInt(4, dpi), lx)
+	}
+
+	// Shorter StartAllBack/Win10 taskbar heights (40dp and 30dp) must keep font and arrow icon
+	// strictly smaller than rowHeight so stacked rows never touch or clip vertically.
+	token, err := StartupGDIPlus()
+	if err != nil {
+		t.Fatalf("StartupGDIPlus failed: %v", err)
+	}
+	defer ShutdownGDIPlus(token)
+
+	app := NewApp(config.Default(), "", network.NewMonitor(), false)
+	app.fontFamily = ResolveTaskbarFontName()
+	m40 := app.computeMetrics(192, 3840, 80)
+	if m40.iconSize >= m40.rowHeight || m40.fontPx >= m40.rowHeight {
+		t.Fatalf("40dp StartAllBack taskbar should fit icon/font inside rowHeight: icon=%d font=%d row=%d",
+			m40.iconSize, m40.fontPx, m40.rowHeight)
+	}
+	m30 := app.computeMetrics(96, 1920, 30)
+	if m30.height > 24 || m30.fontPx > m30.rowHeight {
+		t.Fatalf("30dp compact StartAllBack taskbar metrics overflowed: %+v", m30)
+	}
+}
