@@ -65,7 +65,6 @@ type trayProbeCache struct {
 	pendingHWND uintptr
 	pendingTB   rect
 	pendingDPI  uint32
-	pendingIgn  uintptr
 	inFlight    bool
 
 	result cachedUIATray
@@ -110,9 +109,9 @@ func isSystemTrayUIAElement(className, automationID string, r, tb rect, dpi uint
 	}
 
 	isTrayIdent := strings.HasPrefix(className, "SystemTray.") || strings.Contains(className, "SystemTray")
-	if !isTrayIdent {
-		switch strings.ToLower(automationID) {
-		case "systemtrayicon",
+	if !isTrayIdent && automationID != "" {
+		for _, id := range [...]string{
+			"systemtrayicon",
 			"showhiddenicons",
 			"controlcenterbutton",
 			"notificationcenterbutton",
@@ -124,8 +123,12 @@ func isSystemTrayUIAElement(className, automationID string, r, tb rect, dpi uint
 			"showdesktop",
 			"showdesktoppipe",
 			"copilot",
-			"copilotbutton":
-			isTrayIdent = true
+			"copilotbutton",
+		} {
+			if strings.EqualFold(automationID, id) {
+				isTrayIdent = true
+				break
+			}
 		}
 	}
 	if !isTrayIdent {

@@ -8,7 +8,7 @@
   #define OutputDir "..\..\dist\setup"
 #endif
 #ifndef OutputBaseFilename
-  #define OutputBaseFilename "WhatsMySpeed-" + AppVersion + "-win-x64-setup"
+  #define OutputBaseFilename "WhatsMySpeed-v" + AppVersion + "-win-x64-setup"
 #endif
 
 [Setup]
@@ -80,7 +80,6 @@ const
   HostWindowClass = 'WhatsMySpeedHostWindow';
   RunRegKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
   StartupApprovedRunKey = 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run';
-  UninstallRegKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{E208ED6D-EF6E-4953-BAF1-16117F273C1E}_is1';
   AppRegValueName = 'WhatsMySpeed';
   CloseTimeoutMs = 5000;
   MutexWaitMs = 2000;
@@ -113,8 +112,13 @@ begin
 end;
 
 function GetInstalledExePath(): string;
+var
+  Dir: string;
 begin
-  Result := NormalizePath(ExpandConstant('{app}')) + '\whatsmyspeed.exe';
+  Dir := NormalizePath(ExpandConstant('{app}'));
+  while (Length(Dir) > 0) and (Dir[Length(Dir)] = '\') do
+    Delete(Dir, Length(Dir), 1);
+  Result := Dir + '\whatsmyspeed.exe';
 end;
 
 function GetProcessExePath(PID: DWORD): string;
@@ -180,10 +184,19 @@ begin
     end;
     if IsWindow(Wnd) <> 0 then
       Exit;
-    if (WaitProc <> 0) and (TimeoutMs > Elapsed) then
+    if WaitProc <> 0 then
     begin
-      if WaitForSingleObject(WaitProc, DWORD(TimeoutMs - Elapsed)) <> WAIT_OBJECT_0 then
-        Exit;
+      if TimeoutMs > Elapsed then
+      begin
+        if WaitForSingleObject(WaitProc, DWORD(TimeoutMs - Elapsed)) <> WAIT_OBJECT_0 then
+          Exit;
+      end
+      else
+      begin
+        // Window vanished right on the final tick; allow a brief grace wait for process exit/file unlock.
+        if WaitForSingleObject(WaitProc, 250) <> WAIT_OBJECT_0 then
+          Exit;
+      end;
     end;
     Result := True;
   finally
@@ -231,15 +244,15 @@ begin
       if IsStoreExePath(ExePath) then
       begin
         SawStore := True;
-      end
-      else
-      begin
-        if not CloseWindowAndWait(Wnd, PID, CloseTimeoutMs) then
-          CloseFailed := True;
-      end;
-      if SawStore or CloseFailed then
         Break;
-      Wnd := FindWindowExW(0, Wnd, HostWindowClass, 0);
+      end;
+      if not CloseWindowAndWait(Wnd, PID, CloseTimeoutMs) then
+      begin
+        CloseFailed := True;
+        Break;
+      end;
+      // Restart scan from 0 because Wnd was just destroyed (passing a destroyed hwndChildAfter stops FindWindowExW).
+      Wnd := FindWindowExW(0, 0, HostWindowClass, 0);
     end;
 
     if SawStore then
@@ -314,6 +327,9 @@ begin
           CloseFailed := True;
           Break;
         end;
+        // Restart scan from 0 because Wnd was just destroyed.
+        Wnd := FindWindowExW(0, 0, HostWindowClass, 0);
+        Continue;
       end;
       Wnd := FindWindowExW(0, Wnd, HostWindowClass, 0);
     end;

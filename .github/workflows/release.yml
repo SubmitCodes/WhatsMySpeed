@@ -123,12 +123,12 @@ jobs:
 
           $prevEAP = $ErrorActionPreference
           $ErrorActionPreference = 'Continue'
-          gh release view $tag --repo $env:GITHUB_REPOSITORY --json id,isDraft 2>$null | Out-Null
+          $relJson = gh release view $tag --repo $env:GITHUB_REPOSITORY --json id,isDraft 2>$null
           $exists = $LASTEXITCODE -eq 0
           $ErrorActionPreference = $prevEAP
 
-          if ($exists) {
-            $relInfo = gh release view $tag --repo $env:GITHUB_REPOSITORY --json id,isDraft | ConvertFrom-Json
+          if ($exists -and $relJson) {
+            $relInfo = $relJson | ConvertFrom-Json
             if ($relInfo.isDraft) {
               Write-Host "Uploading assets to existing draft release $tag..."
             } else {
@@ -150,4 +150,3 @@ jobs:
             & gh @ghArgs
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

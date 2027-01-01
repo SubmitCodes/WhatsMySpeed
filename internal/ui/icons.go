@@ -751,13 +751,19 @@ func rasterizeSVGWithBrush(assetPath string, width, height int32, makeBrush func
 		runtime.KeepAlive(buf)
 		return 0, nil, fmt.Errorf("GdipGetImageGraphicsContext failed with status %d", st)
 	}
-	defer procGdipDeleteGraphics.Call(graphics)
+	defer func() {
+		if graphics != 0 {
+			_, _, _ = procGdipDeleteGraphics.Call(graphics)
+		}
+	}()
 
 	_, _, _ = procGdipGraphicsClear.Call(graphics, 0x00000000)
 	_, _, _ = procGdipSetSmoothingMode.Call(graphics, gpSmoothingModeHighQuality)
 
 	brush, err := makeBrush()
 	if err != nil {
+		_, _, _ = procGdipDeleteGraphics.Call(graphics)
+		graphics = 0
 		_, _, _ = procGdipDisposeImage.Call(gpBitmap)
 		runtime.KeepAlive(buf)
 		return 0, nil, err
@@ -766,6 +772,8 @@ func rasterizeSVGWithBrush(assetPath string, width, height int32, makeBrush func
 
 	gpPath, err := svg.buildGpPath(0, 0, width, height)
 	if err != nil {
+		_, _, _ = procGdipDeleteGraphics.Call(graphics)
+		graphics = 0
 		_, _, _ = procGdipDisposeImage.Call(gpBitmap)
 		runtime.KeepAlive(buf)
 		return 0, nil, err

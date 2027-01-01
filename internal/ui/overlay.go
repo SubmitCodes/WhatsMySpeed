@@ -483,6 +483,9 @@ func (a *App) ensureOverlayWindow() bool {
 func (a *App) recreateOverlayWindow() {
 	a.cancelOverlayDrag(false)
 	a.hideOverlayTooltip()
+	if a.tooltip != nil {
+		a.tooltip.Destroy()
+	}
 	a.stopValueFade()
 	a.isHovered = false
 	a.trackingLeave = false
@@ -558,7 +561,11 @@ func (a *App) handleMessage(hwnd uintptr, message uint32, wParam, lParam uintptr
 			if a.hostHWND != 0 {
 				_, _, _ = procKillTimer.Call(a.hostHWND, timerWakeRecoverID)
 			}
-			if !a.isOverlayHealthyForCurrentTaskbar() {
+			if a.cfg.DisplayMode == config.ModeHide && a.hwnd == 0 {
+				if a.tray != nil && !a.cfg.HideTrayIcon && !a.tray.added {
+					a.refreshEnvironment(true)
+				}
+			} else if !a.isOverlayHealthyForCurrentTaskbar() {
 				a.recoverOverlayAndTaskbar(true, 0, false)
 			} else if a.tray != nil && !a.cfg.HideTrayIcon && !a.tray.added {
 				a.refreshEnvironment(true)
@@ -568,7 +575,11 @@ func (a *App) handleMessage(hwnd uintptr, message uint32, wParam, lParam uintptr
 			if a.hostHWND != 0 {
 				_, _, _ = procKillTimer.Call(a.hostHWND, timerDisplaySettleID)
 			}
-			if !a.isOverlayHealthyForCurrentTaskbar() {
+			if a.cfg.DisplayMode == config.ModeHide && a.hwnd == 0 {
+				if a.tray != nil && !a.cfg.HideTrayIcon && !a.tray.added {
+					a.refreshEnvironment(true)
+				}
+			} else if !a.isOverlayHealthyForCurrentTaskbar() {
 				a.recoverOverlayAndTaskbar(true, 0, false)
 			} else if a.tray != nil && !a.cfg.HideTrayIcon && !a.tray.added {
 				a.refreshEnvironment(true)
@@ -1144,7 +1155,7 @@ func (a *App) onSampleTick() {
 	}
 
 	prevAppLight := a.isAppLightTheme
-	a.refreshEnvironment(false)
+	tbInfo := a.refreshEnvironment(false)
 	nextUpBps := a.currentSample.UploadBytesPerSec
 	nextDownBps := a.currentSample.DownloadBytesPerSec
 	nextUp := a.formatRate(nextUpBps)
@@ -1165,7 +1176,7 @@ func (a *App) onSampleTick() {
 		globalTrayProbe.Trigger(a.taskbarHWND, a.lastTaskbarRect, a.currentDPI, minAge)
 	}
 	a.updateTrayTooltip()
-	a.renderAndPosition()
+	a.positionOverlayWithInfo(true, tbInfo)
 	a.syncTooltipOnTick()
 
 	if a.settings != nil {
@@ -1238,7 +1249,7 @@ func (a *App) resolvedOverlayColors() ThemeColors {
 	)
 }
 
-func (a *App) refreshEnvironment(forceTrayReadd bool) {
+func (a *App) refreshEnvironment(forceTrayReadd bool) TaskbarInfo {
 	info := QueryTaskbarInfoWithExclusion(a.hwnd)
 	dpi := info.DPI
 	if dpi == 0 {
@@ -1284,6 +1295,7 @@ func (a *App) refreshEnvironment(forceTrayReadd bool) {
 			_ = a.tray.SyncIcon(dpi, colors, forceTrayReadd)
 		}
 	}
+	return info
 }
 
 func (a *App) rebuildDrawingResources(dpi uint32, isLight bool, taskbarWidth, taskbarHeight int32) {
@@ -2152,12 +2164,25 @@ func (a *App) positionOverlay(repaint bool) {
 	if a.dragging {
 		return
 	}
+	if !a.ensureOverlayWindow() {
+		return
+	}
+	a.positionOverlayWithInfo(repaint, QueryTaskbarInfoWithExclusion(a.hwnd))
+}
+
+func (a *App) positionOverlayWithInfo(repaint bool, info TaskbarInfo) {
+	if a.cfg.DisplayMode == config.ModeHide {
+		a.hideOverlayWindow()
+		return
+	}
+	if a.dragging {
+		return
+	}
 
 	if !a.ensureOverlayWindow() {
 		return
 	}
 
-	info := QueryTaskbarInfoWithExclusion(a.hwnd)
 	a.ensureWinEventHooks(info.TaskbarHWND)
 	a.taskbarHWND = info.TaskbarHWND
 	if info.Valid && !info.TaskbarRect.Empty() {
@@ -2273,7 +2298,7 @@ func (a *App) positionOverlay(repaint bool) {
 
 	paintX, paintY := x, y
 	zAfter := hwndTopmost
-	aboveTarget := info.TaskbarHWND == 0 || isWindowAbove(a.hwnd, info.TaskbarHWND)
+	aboveTarget := true
 	if a.attachedParent != 0 {
 		if cx, cy, ok := mapScreenRectToClientOrigin(a.attachedParent, x, y, a.metrics.width, a.metrics.height); ok {
 			paintX, paintY = cx, cy
@@ -2283,6 +2308,8 @@ func (a *App) positionOverlay(repaint bool) {
 		}
 		zAfter = hwndTop
 		aboveTarget = getTopChildWindow(a.attachedParent) == a.hwnd
+	} else {
+		aboveTarget = info.TaskbarHWND == 0 || isWindowAbove(a.hwnd, info.TaskbarHWND)
 	}
 
 	winVisible := isWindowActuallyVisible(a.hwnd)

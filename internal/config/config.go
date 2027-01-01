@@ -788,8 +788,9 @@ func SaveTo(path string, cfg Config) error {
 }
 
 var (
-	queryAutoStart = IsAutoStartEnabled
-	applyAutoStart = SetAutoStart
+	queryAutoStart      = IsAutoStartEnabled
+	applyAutoStart      = SetAutoStart
+	queryStartupAllowed = func() bool { return isStartupApprovedEnabled(AppName) }
 )
 
 func hasAllConfigKeys(raw map[string]json.RawMessage) bool {
@@ -869,7 +870,10 @@ func LoadAndSyncStartup(path string) (Config, error) {
 	}
 
 	regEnabled, rErr := queryAutoStart()
-	if rErr != nil || regEnabled != cfg.StartWithWindows || (!IsPackaged() && cfg.StartWithWindows) {
+	if !IsPackaged() && cfg.StartWithWindows && !queryStartupAllowed() {
+		// Respect Task Manager -> Startup apps disable state instead of clearing it on launch.
+		cfg.StartWithWindows = false
+	} else if rErr != nil || regEnabled != cfg.StartWithWindows || (!IsPackaged() && cfg.StartWithWindows) {
 		if sErr := applyAutoStart(cfg.StartWithWindows); sErr != nil && rErr == nil {
 			cfg.StartWithWindows = regEnabled
 		}

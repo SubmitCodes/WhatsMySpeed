@@ -258,6 +258,7 @@ var (
 	modShcore   = windows.NewLazySystemDLL("shcore.dll")
 
 	procGetModuleHandleW              = modKernel32.NewProc("GetModuleHandleW")
+	procSetLastError                  = modKernel32.NewProc("SetLastError")
 	procRtlMoveMemory                 = modKernel32.NewProc("RtlMoveMemory")
 	procRegisterApplicationRestart    = modKernel32.NewProc("RegisterApplicationRestart")
 	procUnregisterApplicationRestart  = modKernel32.NewProc("UnregisterApplicationRestart")
@@ -1006,7 +1007,6 @@ func mapScreenRectToClientOrigin(parent uintptr, x, y, w, h int32) (int32, int32
 	}
 	if procMapWindowPoints.Find() == nil {
 		rc := rect{Left: x, Top: y, Right: x + w, Bottom: y + h}
-		procSetLastError := modKernel32.NewProc("SetLastError")
 		if procSetLastError.Find() == nil {
 			_, _, _ = procSetLastError.Call(0)
 		}

@@ -124,6 +124,8 @@ func tooltipSubclassProc(hwnd, message, wParam, lParam uintptr) uintptr {
 	case wmNcDestroy:
 		unregisterTooltipSubclass(hwnd)
 		tt.prevProc = 0
+		tt.hwnd = 0
+		tt.ownerHWND = 0
 		res, _, _ := procCallWindowProcW.Call(prev, hwnd, message, wParam, lParam)
 		return res
 

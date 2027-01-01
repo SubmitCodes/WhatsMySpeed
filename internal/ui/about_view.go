@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -154,7 +155,7 @@ func (w *SettingsWindow) startUpdateCheck() {
 		tag, relURL, err := fetchLatestRelease(ctx, latestReleaseAPI)
 		w.updMu.Lock()
 		w.updCancel = nil
-		if ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.Canceled) {
 			w.updMu.Unlock()
 			return
 		}

@@ -433,27 +433,28 @@ func (s *Store) flushAt(now time.Time) error {
 		Tests:   append([]TestRunEntry(nil), s.tests...),
 	}
 	sortTestsNewestFirst(payload.Tests)
-	prevFlush := s.lastFlush
 	s.dirty = false
 	s.lastFlush = now
 	s.mu.Unlock()
 
 	data, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
-		s.restoreDirty(prevFlush)
+		s.markDirty()
 		return err
 	}
 	if err := writeAtomically(s.path, data); err != nil {
-		s.restoreDirty(prevFlush)
+		s.markDirty()
 		return err
 	}
 	return nil
 }
 
-func (s *Store) restoreDirty(prevFlush time.Time) {
+// markDirty keeps lastFlush at now so FlushIfDue backs off for flushInterval
+// instead of blocking the UI thread every second on persistent write errors.
+// Explicit Flush() calls on speed test completion, Clear(), and exit retry immediately.
+func (s *Store) markDirty() {
 	s.mu.Lock()
 	s.dirty = true
-	s.lastFlush = prevFlush
 	s.mu.Unlock()
 }
 

@@ -334,13 +334,6 @@ func buildContextMenuItemsWithAdapters(cfg config.Config, autoStart bool, adapte
 	return items, choices
 }
 
-// ShowContextMenu displays the custom DPI-scaled popup menu at the cursor position
-// and returns the selected command ID (or 0 if dismissed).
-func (t *TrayManager) ShowContextMenu(cfg config.Config, autoStart bool) uint32 {
-	cmd, _ := t.ShowContextMenuWithAdapters(cfg, autoStart)
-	return cmd
-}
-
 // ShowContextMenuWithAdapters displays the popup menu with live network adapters
 // and returns both the selected command ID and the adapter choice slice backing dynamic IDs.
 func (t *TrayManager) ShowContextMenuWithAdapters(cfg config.Config, autoStart bool) (uint32, []network.AdapterInfo) {

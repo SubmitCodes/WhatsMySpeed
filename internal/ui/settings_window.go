@@ -4197,6 +4197,7 @@ func (w *SettingsWindow) renderScene(gfx uintptr, width, height int32, dpi uint3
 	w.pageMaxScroll[w.activeTab] = maxScroll
 	if w.pageScroll[w.activeTab] > maxScroll {
 		w.pageScroll[w.activeTab] = maxScroll
+		w.invalidate()
 	}
 	if maxScroll > 0 && viewH > s(24) {
 		sbTop := scrollClip.Top + s(4)

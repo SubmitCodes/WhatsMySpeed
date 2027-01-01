@@ -864,7 +864,7 @@ func measureUpload(ctx context.Context, opts Options, onUpdate func(frac, mbps f
 				req.Header.Set("Content-Type", "application/octet-stream")
 				resp, err := opts.Client.Do(req)
 				if err != nil {
-					if phaseCtx.Err() != nil && errors.Is(err, phaseCtx.Err()) {
+					if phaseCtx.Err() != nil && (errors.Is(phaseCtx.Err(), context.DeadlineExceeded) || errors.Is(err, phaseCtx.Err())) {
 						return nil
 					}
 					body.rollback()

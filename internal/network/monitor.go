@@ -160,6 +160,7 @@ type Monitor struct {
 	lastTime     time.Time
 	lastSample   SpeedSample
 	lastByLUID   map[uint64]interfaceCounters
+	nextByLUID   map[uint64]interfaceCounters
 	readFn       counterSnapshotFn
 	readTargetFn targetCounterSnapshotFn
 	nowFn        func() time.Time
@@ -250,13 +251,19 @@ func (m *Monitor) Sample() (SpeedSample, error) {
 		return SpeedSample{Timestamp: now}, err
 	}
 
-	current := make(map[uint64]interfaceCounters, len(rows))
+	current := m.nextByLUID
+	if current == nil {
+		current = make(map[uint64]interfaceCounters, len(rows))
+	} else {
+		clear(current)
+	}
 	for _, r := range rows {
 		current[r.luid] = r
 	}
+	m.nextByLUID = current
 
 	if !m.initialized {
-		m.lastByLUID = current
+		m.lastByLUID, m.nextByLUID = current, m.lastByLUID
 		m.lastTime = now
 		m.initialized = true
 		m.lastSample = SpeedSample{
@@ -271,7 +278,7 @@ func (m *Monitor) Sample() (SpeedSample, error) {
 	wallElapsed := now.Round(0).Sub(m.lastTime.Round(0)).Seconds()
 	// Guard against system sleep/suspend spikes or clock jumps.
 	if elapsed <= 0 || elapsed > 10.0 || wallElapsed > 10.0 {
-		m.lastByLUID = current
+		m.lastByLUID, m.nextByLUID = current, m.lastByLUID
 		m.lastTime = now
 		m.lastSample = SpeedSample{
 			ActiveInterfaces: len(current),
@@ -311,7 +318,7 @@ func (m *Monitor) Sample() (SpeedSample, error) {
 		}
 	}
 
-	m.lastByLUID = current
+	m.lastByLUID, m.nextByLUID = current, m.lastByLUID
 	m.lastTime = now
 	m.lastSample = SpeedSample{
 		DownloadBytesPerSec: float64(deltaIn) / elapsed,
@@ -716,12 +723,17 @@ func readWindowsCountersForTarget(targetGUID string) ([]interfaceCounters, error
 	}
 
 	rows := unsafe.Slice(&tablePtr.Table[0], n)
+	wantGUID, guidErr := windows.GUIDFromString(norm)
 	for i := range rows {
 		row := &rows[i]
 		if row.InterfaceAndOperStatusFlags&flagFilterInterface != 0 {
 			continue
 		}
-		if NormalizeAdapterGUID(row.InterfaceGuid.String()) != norm {
+		if guidErr == nil {
+			if row.InterfaceGuid != wantGUID {
+				continue
+			}
+		} else if NormalizeAdapterGUID(row.InterfaceGuid.String()) != norm {
 			continue
 		}
 		if !isInterfaceConnected(row) {
@@ -753,7 +765,11 @@ func readWindowsCounters() ([]interfaceCounters, error) {
 	}
 
 	rows := unsafe.Slice(&tablePtr.Table[0], n)
-	counters := make([]interfaceCounters, 0, n)
+	initCap := n
+	if initCap > 8 {
+		initCap = 8
+	}
+	counters := make([]interfaceCounters, 0, initCap)
 	for i := range rows {
 		row := &rows[i]
 		if !isCountableInterface(row) {
