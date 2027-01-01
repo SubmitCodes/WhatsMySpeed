@@ -5683,3 +5683,146 @@ func TestHideTrayIconToggleAndContextMenu(t *testing.T) {
 		t.Fatal("expected confirmResetCustom to restore HideTrayIcon=false")
 	}
 }
+
+func TestDisplayChangeRecoveryAndPopupFallback(t *testing.T) {
+	origULW := updateLayeredWindowCall
+	origTray := shellNotifyIconCall
+	defer func() {
+		updateLayeredWindowCall = origULW
+		shellNotifyIconCall = origTray
+	}()
+
+	var trayAdds int
+	shellNotifyIconCall = func(msg uint32, _ *notifyIconDataW) bool {
+		if msg == nimAdd {
+			trayAdds++
+		}
+		return true
+	}
+
+	token, err := StartupGDIPlus()
+	if err != nil {
+		t.Fatalf("StartupGDIPlus failed: %v", err)
+	}
+	defer ShutdownGDIPlus(token)
+
+	cfg := config.Default()
+	// Keep isolated from live Shell_TrayWnd during handleMessage tests.
+	cfg.DisplayMode = config.ModeHide
+	app := NewApp(cfg, filepath.Join(t.TempDir(), "config.json"), network.NewMonitor(), false)
+	app.fontFamily = ResolveTaskbarFontName()
+	app.tray = NewTrayManager(0)
+	app.wmTaskbarCreated = 0xC124
+	defer app.tray.Remove()
+	defer app.releaseRenderResources()
+
+	seedStaleOverlay := func(hwnd uintptr) {
+		app.hwnd = hwnd
+		app.attachedParent = 0x2222
+		app.forcePopupFallbackForParent = 0x2222
+		app.isVisible = true
+		app.hasPos = true
+		app.trackingLeave = true
+		app.lastTraySpan = 240
+		app.lastTrayVertical = false
+		app.lastTrayDPI = 96
+		app.lastMonitorRect = rect{Left: 0, Top: 0, Right: 1920, Bottom: 1080}
+	}
+
+	// 1. Unrelated WM_SETTINGCHANGE (e.g., theme/env broadcast) must NOT drop overlay state.
+	const fakeHWND uintptr = 0x3333
+	seedStaleOverlay(fakeHWND)
+	if ret := app.handleMessage(0, wmSettingChange, 0, 0); ret != 0 {
+		t.Fatalf("wmSettingChange(0) returned %d, want 0", ret)
+	}
+	if app.hwnd != fakeHWND || app.lastTraySpan != 240 || app.attachedParent != 0x2222 {
+		t.Fatalf("unrelated wmSettingChange unexpectedly reset overlay state: hwnd=%x span=%d parent=%x",
+			app.hwnd, app.lastTraySpan, app.attachedParent)
+	}
+
+	// 2. Display/DPI/workarea/TaskbarCreated messages must drop stale overlay HWND and caches cleanly without quitting.
+	for _, tc := range []struct {
+		name   string
+		msg    uint32
+		wParam uintptr
+	}{
+		{"wmDisplayChange", wmDisplayChange, 0},
+		{"wmDpiChanged", wmDpiChanged, 0},
+		{"wmDpiChangedAfterParent", wmDpiChangedAfterParent, 0},
+		{"wmSettingChange(SPI_SETWORKAREA)", wmSettingChange, spiSetWorkArea},
+		{"TaskbarCreated", app.wmTaskbarCreated, 0},
+		{"timerWakeRecoverID", wmTimer, timerWakeRecoverID},
+	} {
+		seedStaleOverlay(fakeHWND)
+		if ret := app.handleMessage(0, tc.msg, tc.wParam, 0); ret != 0 {
+			t.Fatalf("%s returned %d, want 0", tc.name, ret)
+		}
+		if app.hwnd != 0 || app.attachedParent != 0 || app.forcePopupFallbackForParent != 0 ||
+			app.isVisible || app.hasPos || app.trackingLeave || app.lastTraySpan != 0 ||
+			!app.lastMonitorRect.Empty() || app.userClosing {
+			t.Fatalf("%s did not cleanly reset stale state: hwnd=%x parent=%x fb=%x vis=%v pos=%v track=%v span=%d mon=%+v closing=%v",
+				tc.name, app.hwnd, app.attachedParent, app.forcePopupFallbackForParent,
+				app.isVisible, app.hasPos, app.trackingLeave, app.lastTraySpan, app.lastMonitorRect, app.userClosing)
+		}
+	}
+
+	// 3. Recovery must respect HideTrayIcon=true (never resurrect a hidden tray icon).
+	trayAdds = 0
+	app.cfg.DisplayMode = config.ModeBoth
+	app.cfg.HideTrayIcon = true
+	app.refreshEnvironment(true)
+	if trayAdds != 0 || app.tray.added {
+		t.Fatalf("expected HideTrayIcon=true to suppress tray re-add on recovery, adds=%d added=%v", trayAdds, app.tray.added)
+	}
+
+	// 4. UpdateLayeredWindow failure on a WS_CHILD triggers false return and fallback flag.
+	app.cfg.DisplayMode = config.ModeBoth
+	app.rebuildDrawingResourcesWithColors(96, ColorsForTheme(false), 1920, 48)
+	if app.memDC == 0 || app.gpBitmap == 0 || app.gpFont == 0 {
+		t.Fatal("expected initialized GDI/GDI+ render resources")
+	}
+	ulwCalls := 0
+	updateLayeredWindowCall = func(hwnd, hdcDst uintptr, pptDst *point, psize *size, hdcSrc uintptr, pptSrc *point, crKey uint32, pblend *blendFunction, dwFlags uint32) bool {
+		ulwCalls++
+		return false
+	}
+	app.hwnd = fakeHWND
+	app.attachedParent = 0x4444
+	app.isVisible = true
+	app.cfg.DisplayMode = config.ModeHide // prevent positionOverlay inside paintLayered from touching live Shell_TrayWnd
+	if ok := app.paintLayeredAt(10, 10); ok {
+		t.Fatal("expected paintLayeredAt to return false when UpdateLayeredWindow fails twice")
+	}
+	if ulwCalls != 2 {
+		t.Fatalf("expected 2 UpdateLayeredWindow attempts (initial + retry), got %d", ulwCalls)
+	}
+
+	// Also verify paintLayered records forcePopupFallbackForParent on child failure.
+	app.cfg.DisplayMode = config.ModeBoth
+	app.isVisible = true
+	app.attachedParent = 0x5555
+	app.forcePopupFallbackForParent = 0
+	ulwCalls = 0
+	// Intercept positionOverlay by switching ModeHide inside the second ULW failure callback.
+	updateLayeredWindowCall = func(hwnd, hdcDst uintptr, pptDst *point, psize *size, hdcSrc uintptr, pptSrc *point, crKey uint32, pblend *blendFunction, dwFlags uint32) bool {
+		ulwCalls++
+		if ulwCalls == 2 {
+			app.cfg.DisplayMode = config.ModeHide
+		}
+		return false
+	}
+	app.paintLayered()
+	if app.forcePopupFallbackForParent != 0x5555 {
+		t.Fatalf("expected forcePopupFallbackForParent=0x5555 after child ULW failure, got 0x%x", app.forcePopupFallbackForParent)
+	}
+
+	// Succeeding ULW returns true on the first attempt.
+	ulwCalls = 0
+	updateLayeredWindowCall = func(hwnd, hdcDst uintptr, pptDst *point, psize *size, hdcSrc uintptr, pptSrc *point, crKey uint32, pblend *blendFunction, dwFlags uint32) bool {
+		ulwCalls++
+		return true
+	}
+	if ok := app.paintLayeredAt(10, 10); !ok || ulwCalls != 1 {
+		t.Fatalf("expected paintLayeredAt success in 1 call, got ok=%v calls=%d", ok, ulwCalls)
+	}
+}

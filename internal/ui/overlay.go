@@ -127,17 +127,19 @@ type App struct {
 	dragTaskbarRect     rect
 	dragDPI             uint32
 
-	winEventCB         uintptr
-	foregroundHook     uintptr
-	explorerHook       uintptr
-	explorerPID        uint32
-	taskbarHWND        uintptr
-	lastTaskbarRect    rect
-	lastTraySpan       int32
-	lastTrayVertical   bool
-	lastTrayDPI        uint32
-	startupSettleUntil time.Time
-	syncPending        atomic.Bool
+	winEventCB                  uintptr
+	foregroundHook              uintptr
+	explorerHook                uintptr
+	explorerPID                 uint32
+	taskbarHWND                 uintptr
+	lastTaskbarRect             rect
+	lastMonitorRect             rect
+	forcePopupFallbackForParent uintptr
+	lastTraySpan                int32
+	lastTrayVertical            bool
+	lastTrayDPI                 uint32
+	startupSettleUntil          time.Time
+	syncPending                 atomic.Bool
 
 	metrics layoutMetrics
 
@@ -413,6 +415,51 @@ func (a *App) ensureOverlayWindow() bool {
 	return a.hwnd != 0
 }
 
+// recreateOverlayWindow drops the current overlay HWND and stale taskbar/monitor caches so
+// the next render creates and attaches a fresh layered window (matching a clean app restart
+// without interrupting the host window, tray icon, settings UI, or history tracking).
+func (a *App) recreateOverlayWindow() {
+	a.cancelOverlayDrag(false)
+	a.hideOverlayTooltip()
+	a.stopValueFade()
+	a.isHovered = false
+	a.trackingLeave = false
+	if a.hwnd != 0 {
+		old := a.hwnd
+		// Clear a.hwnd before DestroyWindow so wmDestroy does not affect new state or quit the app.
+		a.hwnd = 0
+		a.attachedParent = 0
+		a.isVisible = false
+		a.hasPos = false
+		_, _, _ = procDestroyWindow.Call(old)
+	} else {
+		a.attachedParent = 0
+		a.isVisible = false
+		a.hasPos = false
+	}
+	a.forcePopupFallbackForParent = 0
+	a.lastTraySpan = 0
+	a.lastTrayVertical = false
+	a.lastTrayDPI = 0
+	a.lastTaskbarRect = rect{}
+	a.lastMonitorRect = rect{}
+}
+
+func (a *App) recoverOverlayAndTaskbar(forceTrayReadd bool, settleDur time.Duration, armDelayed bool) {
+	if settleDur > 0 {
+		a.startupSettleUntil = time.Now().Add(settleDur)
+	}
+	a.recreateOverlayWindow()
+	a.refreshEnvironment(forceTrayReadd)
+	if a.taskbarHWND != 0 && !a.lastTaskbarRect.Empty() {
+		globalTrayProbe.Trigger(a.taskbarHWND, a.lastTaskbarRect, a.currentDPI, 0)
+	}
+	a.renderAndPosition()
+	if armDelayed && a.hostHWND != 0 {
+		_, _, _ = procSetTimer.Call(a.hostHWND, timerWakeRecoverID, wakeRecoverDelayMs, 0)
+	}
+}
+
 func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	activeAppMu.Lock()
 	app := activeApp
@@ -427,12 +474,7 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 
 func (a *App) handleMessage(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	if a.wmTaskbarCreated != 0 && message == a.wmTaskbarCreated {
-		a.startupSettleUntil = time.Now().Add(20 * time.Second)
-		a.refreshEnvironment(true)
-		if a.taskbarHWND != 0 && !a.lastTaskbarRect.Empty() {
-			globalTrayProbe.Trigger(a.taskbarHWND, a.lastTaskbarRect, a.currentDPI, 0)
-		}
-		a.renderAndPosition()
+		a.recoverOverlayAndTaskbar(true, 20*time.Second, true)
 		return 0
 	}
 
@@ -452,12 +494,8 @@ func (a *App) handleMessage(hwnd uintptr, message uint32, wParam, lParam uintptr
 			if a.hostHWND != 0 {
 				_, _, _ = procKillTimer.Call(a.hostHWND, timerWakeRecoverID)
 			}
-			a.refreshEnvironment(true)
-			if a.taskbarHWND != 0 && !a.lastTaskbarRect.Empty() {
-				globalTrayProbe.Trigger(a.taskbarHWND, a.lastTaskbarRect, a.currentDPI, 0)
-			}
+			a.recoverOverlayAndTaskbar(true, 0, false)
 			a.updateTrayTooltip()
-			a.renderAndPosition()
 		case timerTooltipID:
 			_, _, _ = procKillTimer.Call(a.hostHWND, timerTooltipID)
 			a.tooltipTimerOn = false
@@ -624,12 +662,24 @@ func (a *App) handleMessage(hwnd uintptr, message uint32, wParam, lParam uintptr
 		}
 		return 0
 
-	case wmSettingChange, wmDisplayChange, wmDpiChanged, wmDpiChangedAfterParent:
-		a.refreshEnvironment(false)
-		if a.taskbarHWND != 0 && !a.lastTaskbarRect.Empty() {
-			globalTrayProbe.Trigger(a.taskbarHWND, a.lastTaskbarRect, a.currentDPI, 0)
+	case wmDisplayChange, wmDpiChanged, wmDpiChangedAfterParent:
+		a.recoverOverlayAndTaskbar(false, 15*time.Second, true)
+		a.syncTooltipOnTick()
+		if a.settings != nil {
+			a.settings.RefreshAppearance()
 		}
-		a.renderAndPosition()
+		return 0
+
+	case wmSettingChange:
+		if wParam == spiSetWorkArea {
+			a.recoverOverlayAndTaskbar(false, 15*time.Second, true)
+		} else {
+			a.refreshEnvironment(false)
+			if a.taskbarHWND != 0 && !a.lastTaskbarRect.Empty() {
+				globalTrayProbe.Trigger(a.taskbarHWND, a.lastTaskbarRect, a.currentDPI, 0)
+			}
+			a.renderAndPosition()
+		}
 		a.syncTooltipOnTick()
 		if a.settings != nil {
 			a.settings.RefreshAppearance()
@@ -659,16 +709,8 @@ func (a *App) handleMessage(hwnd uintptr, message uint32, wParam, lParam uintptr
 				a.currentSample = network.SpeedSample{Timestamp: time.Now()}
 			}
 			a.syncDisplayedBaseline()
-			a.startupSettleUntil = time.Now().Add(15 * time.Second)
-			a.refreshEnvironment(true)
-			if a.taskbarHWND != 0 && !a.lastTaskbarRect.Empty() {
-				globalTrayProbe.Trigger(a.taskbarHWND, a.lastTaskbarRect, a.currentDPI, 0)
-			}
+			a.recoverOverlayAndTaskbar(true, 15*time.Second, true)
 			a.updateTrayTooltip()
-			a.renderAndPosition()
-			if a.hostHWND != 0 {
-				_, _, _ = procSetTimer.Call(a.hostHWND, timerWakeRecoverID, wakeRecoverDelayMs, 0)
-			}
 		}
 		return 1
 
@@ -1979,7 +2021,17 @@ func (a *App) positionOverlay(repaint bool) {
 	a.ensureWinEventHooks(info.TaskbarHWND)
 	a.taskbarHWND = info.TaskbarHWND
 	if info.Valid && !info.TaskbarRect.Empty() {
+		if !a.lastMonitorRect.Empty() && !info.MonitorRect.Empty() && a.lastMonitorRect != info.MonitorRect {
+			// Primary taskbar moved to a different monitor or resolution (e.g., monitor power-cycle or KVM switch).
+			a.recreateOverlayWindow()
+			if !a.ensureOverlayWindow() {
+				return
+			}
+		}
 		a.lastTaskbarRect = info.TaskbarRect
+		if !info.MonitorRect.Empty() {
+			a.lastMonitorRect = info.MonitorRect
+		}
 		isVertical := info.TaskbarRect.Height() > info.TaskbarRect.Width()
 		if !info.TrayRect.Empty() {
 			var span int32
@@ -2031,6 +2083,9 @@ func (a *App) positionOverlay(repaint bool) {
 	}
 
 	attachHWND := info.TaskbarHWND
+	if attachHWND != 0 && attachHWND == a.forcePopupFallbackForParent {
+		attachHWND = 0
+	}
 	if attachHWND != 0 && info.Valid && !info.TaskbarRect.Empty() {
 		localChild := rect{
 			Left:   x - info.TaskbarRect.Left,
@@ -2071,7 +2126,15 @@ func (a *App) positionOverlay(repaint bool) {
 		a.lastH != a.metrics.height
 
 	if repaint || !a.isVisible || !winVisible || posChanged {
-		a.paintLayeredAt(paintX, paintY)
+		if !a.paintLayeredAt(paintX, paintY) && a.attachedParent != 0 {
+			a.forcePopupFallbackForParent = a.attachedParent
+			a.attachToTaskbar(0)
+			paintX, paintY = x, y
+			zAfter = hwndTopmost
+			aboveTarget = info.TaskbarHWND == 0 || isWindowAbove(a.hwnd, info.TaskbarHWND)
+			posChanged = true
+			_ = a.paintLayeredAt(paintX, paintY)
+		}
 	}
 
 	if !a.isVisible || !winVisible {
@@ -2214,22 +2277,40 @@ func (a *App) uninstallWinEventHooks() {
 	a.explorerPID = 0
 }
 
+var updateLayeredWindowCall = func(hwnd, hdcDst uintptr, pptDst *point, psize *size, hdcSrc uintptr, pptSrc *point, crKey uint32, pblend *blendFunction, dwFlags uint32) bool {
+	ok, _, _ := procUpdateLayeredWindow.Call(
+		hwnd,
+		hdcDst,
+		uintptr(unsafe.Pointer(pptDst)),
+		uintptr(unsafe.Pointer(psize)),
+		hdcSrc,
+		uintptr(unsafe.Pointer(pptSrc)),
+		uintptr(crKey),
+		uintptr(unsafe.Pointer(pblend)),
+		uintptr(dwFlags),
+	)
+	return ok != 0
+}
+
 func (a *App) paintLayered() {
 	if a.hwnd == 0 || !a.isVisible || a.cfg.DisplayMode == config.ModeHide {
 		return
 	}
-	a.paintLayeredAt(a.lastPaintX, a.lastPaintY)
+	if !a.paintLayeredAt(a.lastPaintX, a.lastPaintY) && a.attachedParent != 0 {
+		a.forcePopupFallbackForParent = a.attachedParent
+		a.positionOverlay(true)
+	}
 }
 
-func (a *App) paintLayeredAt(x, y int32) {
+func (a *App) paintLayeredAt(x, y int32) bool {
 	if a.memDC == 0 || a.gpBitmap == 0 || a.gpFont == 0 {
-		return
+		return true
 	}
 
 	var gfx uintptr
 	st, _, _ := procGdipGetImageGraphicsContext.Call(a.gpBitmap, uintptr(unsafe.Pointer(&gfx)))
 	if st != 0 || gfx == 0 {
-		return
+		return true
 	}
 
 	_, _, _ = procGdipSetSmoothingMode.Call(gfx, gpSmoothingModeHighQuality)
@@ -2256,7 +2337,7 @@ func (a *App) paintLayeredAt(x, y int32) {
 
 	screenDC, _, _ := procGetDC.Call(0)
 	if screenDC == 0 {
-		return
+		return true
 	}
 	defer procReleaseDC.Call(0, screenDC)
 
@@ -2269,34 +2350,17 @@ func (a *App) paintLayeredAt(x, y int32) {
 		AlphaFormat:         acSrcAlpha,
 	}
 
-	ok, _, _ := procUpdateLayeredWindow.Call(
-		a.hwnd,
-		screenDC,
-		uintptr(unsafe.Pointer(&ptDst)),
-		uintptr(unsafe.Pointer(&winSz)),
-		a.memDC,
-		uintptr(unsafe.Pointer(&ptSrc)),
-		0,
-		uintptr(unsafe.Pointer(&blend)),
-		ulwAlpha,
-	)
-	if ok == 0 && a.hwnd != 0 {
-		exStyle := getWindowExStyle(a.hwnd)
-		if (exStyle & wsExLayered) == 0 {
-			setWindowExStyle(a.hwnd, exStyle|wsExLayered)
-		}
-		_, _, _ = procUpdateLayeredWindow.Call(
-			a.hwnd,
-			screenDC,
-			uintptr(unsafe.Pointer(&ptDst)),
-			uintptr(unsafe.Pointer(&winSz)),
-			a.memDC,
-			uintptr(unsafe.Pointer(&ptSrc)),
-			0,
-			uintptr(unsafe.Pointer(&blend)),
-			ulwAlpha,
-		)
+	if updateLayeredWindowCall(a.hwnd, screenDC, &ptDst, &winSz, a.memDC, &ptSrc, 0, &blend, ulwAlpha) {
+		return true
 	}
+	if a.hwnd == 0 {
+		return false
+	}
+	exStyle := getWindowExStyle(a.hwnd)
+	if (exStyle & wsExLayered) == 0 {
+		setWindowExStyle(a.hwnd, exStyle|wsExLayered)
+	}
+	return updateLayeredWindowCall(a.hwnd, screenDC, &ptDst, &winSz, a.memDC, &ptSrc, 0, &blend, ulwAlpha)
 }
 
 func (a *App) drawOverlayContent(gfx uintptr, up, down network.FormattedSpeed) {

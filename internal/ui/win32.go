@@ -40,6 +40,7 @@ const (
 	wmEraseBkgnd            = 0x0014
 	wmEndSession            = 0x0016
 	wmSettingChange         = 0x001A
+	spiSetWorkArea          = 0x002F
 	wmCancelMode            = 0x001F
 	wmSetCursor             = 0x0020
 	wmMouseActivate         = 0x0021
