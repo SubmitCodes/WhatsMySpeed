@@ -304,30 +304,26 @@ func isReBarDeskBandChild(parentCls, cls string, r, tb rect, dpi uint32) bool {
 	if parentCls != "ReBarWindow32" || r.Empty() || tb.Empty() {
 		return false
 	}
-	switch cls {
-	case "MSTaskSwWClass",
-		"MSTaskListWClass",
-		"ReBarWindow32",
-		"WorkerW",
-		"tooltips_class32",
-		"SysShadow",
-		"IME",
-		"MSCTFIME UI":
-		return false
-	}
-	if isTaskbarChromeClass(cls) {
+	if isContainerOrChromeChildClass(cls) || isTaskbarChromeClass(cls) {
 		return false
 	}
 	tol := scaleDPIInt(6, dpi)
 	minDim := scaleDPIInt(12, dpi)
+	maxSpan := scaleDPIInt(480, dpi)
 	if tb.Width() >= tb.Height() {
-		maxBandW := (tb.Width() * 2) / 3
+		maxBandW := tb.Width() / 2
+		if maxSpan < maxBandW && maxSpan > 0 {
+			maxBandW = maxSpan
+		}
 		return r.Width() >= minDim && r.Width() <= maxBandW &&
 			r.Height() >= minDim && r.Height() <= tb.Height()+tol*2 &&
 			r.Top >= tb.Top-tol && r.Bottom <= tb.Bottom+tol &&
 			r.Right > tb.Left && r.Left < tb.Right
 	}
-	maxBandH := (tb.Height() * 2) / 3
+	maxBandH := tb.Height() / 2
+	if maxSpan < maxBandH && maxSpan > 0 {
+		maxBandH = maxSpan
+	}
 	return r.Height() >= minDim && r.Height() <= maxBandH &&
 		r.Width() >= minDim && r.Width() <= tb.Width()+tol*2 &&
 		r.Left >= tb.Left-tol && r.Right <= tb.Right+tol &&
@@ -346,13 +342,33 @@ func isStartSideChromeObstacle(parentCls, cls string, r, tb rect, dpi uint32, is
 	if !isCompactTaskbarWidgetRect(r, tb, dpi) {
 		return false
 	}
+	startEdgeLimit := scaleDPIInt(120, dpi)
+	buttonEdgeLimit := scaleDPIInt(280, dpi)
 	if tb.Width() >= tb.Height() {
 		if isRTL {
-			return r.Left >= tb.Left+tb.Width()/2
+			if r.Left < tb.Left+tb.Width()/2 {
+				return false
+			}
+			if cls == "Start" {
+				return r.Right >= tb.Right-startEdgeLimit
+			}
+			return r.Left >= tb.Right-buttonEdgeLimit
 		}
-		return r.Right <= tb.Left+tb.Width()/2
+		if r.Right > tb.Left+tb.Width()/2 {
+			return false
+		}
+		if cls == "Start" {
+			return r.Left <= tb.Left+startEdgeLimit
+		}
+		return r.Right <= tb.Left+buttonEdgeLimit
 	}
-	return r.Bottom <= tb.Top+tb.Height()/2
+	if r.Bottom > tb.Top+tb.Height()/2 {
+		return false
+	}
+	if cls == "Start" {
+		return r.Top <= tb.Top+startEdgeLimit
+	}
+	return r.Bottom <= tb.Top+buttonEdgeLimit
 }
 
 func collectWin32TrayRect(shellTray, ignoreHWND uintptr, tb rect, dpi uint32, isRTL bool) (rect, bool, []rect) {

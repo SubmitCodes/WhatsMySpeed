@@ -5465,6 +5465,11 @@ func TestStartAllBackTaskbarCompatibility(t *testing.T) {
 	if !isStartSideChromeObstacle("Shell_TrayWnd", "Start", startBtn, tb, dpi, false) {
 		t.Fatal("expected Start button to be classified as Start-side obstacle")
 	}
+	// Centered StartAllBack Start button must not push PositionLeft toward pinned icons.
+	centeredStart := rect{Left: 1800, Top: 2080, Right: 1888, Bottom: 2160}
+	if isStartSideChromeObstacle("Shell_TrayWnd", "Start", centeredStart, tb, dpi, false) {
+		t.Fatal("expected centered Start button not to be classified as left-edge obstacle")
+	}
 	// RTL Start button sits on the right half; vertical Start button sits on the top half.
 	rtlStart := rect{Left: 3752, Top: 2080, Right: 3840, Bottom: 2160}
 	if !isStartSideChromeObstacle("Shell_TrayWnd", "Start", rtlStart, tb, dpi, true) {
@@ -5499,6 +5504,12 @@ func TestStartAllBackTaskbarCompatibility(t *testing.T) {
 	}
 	if isReBarDeskBandChild("ReBarWindow32", "MSTaskSwWClass", rect{Left: 90, Top: 2080, Right: 3036, Bottom: 2160}, tb, dpi) {
 		t.Fatal("expected MSTaskSwWClass never to be treated as DeskBand obstacle")
+	}
+	if isReBarDeskBandChild("ReBarWindow32", "Address Band Root", rect{Left: 96, Top: 2080, Right: 480, Bottom: 2160}, tb, dpi) {
+		t.Fatal("expected Address Band Root container not to be treated as DeskBand obstacle")
+	}
+	if isReBarDeskBandChild("ReBarWindow32", "HwndWrapper[WideContainer]", rect{Left: 100, Top: 2080, Right: 1400, Bottom: 2160}, tb, dpi) {
+		t.Fatal("expected overly wide ReBarWindow32 child (> 480dp) not to be treated as DeskBand obstacle")
 	}
 	if isReBarDeskBandChild("Shell_TrayWnd", "HwndWrapper[DefaultDomain;;4a3603d3]", everythingBand, tb, dpi) {
 		t.Fatal("expected non-ReBarWindow32 parent to return false from isReBarDeskBandChild")
