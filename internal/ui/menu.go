@@ -24,6 +24,7 @@ type menuItemSpec struct {
 	isDefault bool
 	isRadio   bool
 	checked   bool
+	disabled  bool
 	children  []menuItemSpec
 }
 
@@ -326,7 +327,7 @@ func drawPopupMenuLevel(gfx uintptr, lvl *popupMenuLevel, pal menuPalette, dpi u
 			continue
 		}
 
-		highlighted := i == lvl.hoveredIdx || i == activeParentIdx
+		highlighted := !it.disabled && (i == lvl.hoveredIdx || i == activeParentIdx)
 		if highlighted {
 			padX := scaleDPIInt(4, dpi)
 			padY := scaleDPIInt(1, dpi)
@@ -338,7 +339,10 @@ func drawPopupMenuLevel(gfx uintptr, lvl *popupMenuLevel, pal menuPalette, dpi u
 
 		txtColor := pal.text
 		chevColor := pal.muted
-		if highlighted {
+		if it.disabled {
+			txtColor = pal.muted
+			chevColor = scaleARGBAlpha(pal.muted, 0.5)
+		} else if highlighted {
 			txtColor = pal.hoverText
 			chevColor = pal.hoverText
 		}
@@ -346,7 +350,11 @@ func drawPopupMenuLevel(gfx uintptr, lvl *popupMenuLevel, pal menuPalette, dpi u
 		if it.checked {
 			cx := lvl.layout.leftGutterW/2 + scaleDPIInt(1, dpi)
 			cy := top + rowH/2
-			if bIcon, err := gpCreateSolidBrush(pal.accent); err == nil {
+			checkColor := pal.accent
+			if it.disabled {
+				checkColor = scaleARGBAlpha(pal.accent, 0.45)
+			}
+			if bIcon, err := gpCreateSolidBrush(checkColor); err == nil {
 				if it.isRadio {
 					d := scaleDPIInt(8, dpi)
 					_, _, _ = procGdipFillEllipseI.Call(
@@ -487,7 +495,7 @@ func (l *popupMenuLevel) destroy() {
 
 func (l *popupMenuLevel) hitTest(y int32) int {
 	for i, it := range l.items {
-		if !it.isSep && y >= l.layout.itemTops[i] && y < l.layout.itemBottoms[i] {
+		if !it.isSep && !it.disabled && y >= l.layout.itemTops[i] && y < l.layout.itemBottoms[i] {
 			return i
 		}
 	}
@@ -686,7 +694,7 @@ func (s *popupMenuSession) openSubmenuAtDepth(depth, idx int, selectFirst bool) 
 	parent.openSubIdx = idx
 	if selectFirst {
 		for i, ch := range sub.items {
-			if !ch.isSep {
+			if !ch.isSep && !ch.disabled {
 				sub.hoveredIdx = i
 				break
 			}
@@ -711,7 +719,7 @@ func (s *popupMenuSession) moveSelection(lvl *popupMenuLevel, dir int) {
 		} else if start < 0 && dir > 0 {
 			idx = (step - 1) % n
 		}
-		if !lvl.items[idx].isSep {
+		if !lvl.items[idx].isSep && !lvl.items[idx].disabled {
 			lvl.hoveredIdx = idx
 			if lvl.hwnd != 0 {
 				_, _, _ = procInvalidateRect.Call(lvl.hwnd, 0, 0)
@@ -839,7 +847,7 @@ func popupMenuWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uint
 				sess.openSubmenuAtDepth(depth, idx, false)
 				return 0
 			}
-			if !spec.isSep && spec.id != 0 {
+			if !spec.isSep && !spec.disabled && spec.id != 0 {
 				sess.chosenID = spec.id
 				sess.dismiss()
 			}
@@ -875,7 +883,7 @@ func popupMenuWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uint
 				spec := top.items[top.hoveredIdx]
 				if len(spec.children) > 0 {
 					sess.openSubmenuAtDepth(topDepth, top.hoveredIdx, true)
-				} else if !spec.isSep && spec.id != 0 {
+				} else if !spec.isSep && !spec.disabled && spec.id != 0 {
 					sess.chosenID = spec.id
 					sess.dismiss()
 				}

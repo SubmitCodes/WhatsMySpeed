@@ -202,6 +202,7 @@ type Config struct {
 	Layout           OverlayLayout  `json:"layout"`
 	Theme            ThemeMode      `json:"theme"`
 	StartWithWindows bool           `json:"start_with_windows"`
+	HideTrayIcon     bool           `json:"hide_tray_icon"`
 	WidgetPosition   WidgetPosition `json:"widget_position"`
 	PositionOffsetX  int            `json:"position_offset_x"`
 	LockPosition     bool           `json:"lock_position"`
@@ -540,6 +541,10 @@ func NormalizeAdapterName(raw string) string {
 func Normalize(cfg Config) Config {
 	if !ValidDisplayMode(cfg.DisplayMode) {
 		cfg.DisplayMode = ModeBoth
+	}
+	// Never allow both the taskbar speed widget and the system tray icon to be hidden at once.
+	if cfg.DisplayMode == ModeHide && cfg.HideTrayIcon {
+		cfg.HideTrayIcon = false
 	}
 	if !ValidSpeedUnit(cfg.SpeedUnit) {
 		cfg.SpeedUnit = UnitBytes

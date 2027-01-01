@@ -288,16 +288,19 @@ func (w *SettingsWindow) syncSecondaryToggles(animate bool) {
 	histOn := true
 	pillOn := false
 	lockOn := false
+	trayOn := true
 	if w.app != nil {
 		histOn = w.app.cfg.HistoryEnabled
 		pillOn = w.app.cfg.WidgetStyle == config.StylePill
 		lockOn = w.app.cfg.LockPosition
+		trayOn = !w.app.cfg.HideTrayIcon
 	}
 	doAnim := animate && w.isVisible()
 	w.histSwitchAnim.setTargetScaled(togglePosFromBool(histOn), switchAnimDuration, doAnim)
 	w.pillSwitchAnim.setTargetScaled(togglePosFromBool(pillOn), switchAnimDuration, doAnim)
 	w.lockSwitchAnim.setTargetScaled(togglePosFromBool(lockOn), switchAnimDuration, doAnim)
-	if doAnim && (w.histSwitchAnim.animating || w.pillSwitchAnim.animating || w.lockSwitchAnim.animating) {
+	w.traySwitchAnim.setTargetScaled(togglePosFromBool(trayOn), switchAnimDuration, doAnim)
+	if doAnim && (w.histSwitchAnim.animating || w.pillSwitchAnim.animating || w.lockSwitchAnim.animating || w.traySwitchAnim.animating) {
 		w.startAnimTimer()
 	}
 }
@@ -386,6 +389,7 @@ func (w *SettingsWindow) hasActiveAnimations() bool {
 		w.histSwitchAnim.animating ||
 		w.pillSwitchAnim.animating ||
 		w.lockSwitchAnim.animating ||
+		w.traySwitchAnim.animating ||
 		w.advancedAnim.animating ||
 		w.supportPromptAnim.animating ||
 		w.tooltipAnim.animating ||

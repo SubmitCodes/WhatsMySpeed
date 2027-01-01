@@ -98,7 +98,7 @@ func controlTooltipText(act controlAction, dataStr string, cfg config.Config, ru
 	case actUnitBits:
 		return "Display speeds in bps, Kbps, Mbps, Gbps"
 	case actCustomizeAdvancedToggle:
-		return "Show or hide unit lock, decimals, adapter, refresh rate, and animation"
+		return "Show or hide unit lock, decimals, adapter, refresh rate, animation, and tray icon"
 	case actScaleAuto:
 		return "Automatically switch speed units as speed changes"
 	case actScaleKilo:
@@ -207,6 +207,14 @@ func controlTooltipText(act controlAction, dataStr string, cfg config.Config, ru
 	// Shared footer
 	case actAutoStart:
 		return "Launch WhatsMySpeed automatically at sign-in"
+	case actTrayIconToggle:
+		if cfg.DisplayMode == config.ModeHide {
+			return "Tray icon stays on while the taskbar speed meter is hidden"
+		}
+		if cfg.HideTrayIcon {
+			return "Show the WhatsMySpeed icon in the system tray"
+		}
+		return "Hide the system tray icon (right-click the taskbar widget for menu)"
 	case actSupportBMC:
 		return "Support on Buy Me a Coffee (buymeacoffee.com/theshubh77)"
 	case actGitHub:
