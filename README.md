@@ -20,6 +20,8 @@
 - **Setup Installer:** Download `WhatsMySpeed-v*-win-x64-setup.exe` from [GitHub Releases](https://github.com/theshubh77/WhatsMySpeed/releases/latest) for a per-user install with no admin prompt.
 - **Portable EXE / ZIP:** Download `WhatsMySpeed-v*-win-x64-portable.exe` or `.zip` from [GitHub Releases](https://github.com/theshubh77/WhatsMySpeed/releases/latest).
 
+> Setup and Portable share the same settings and history in `%APPDATA%\WhatsMySpeed\`. The Microsoft Store version keeps its own separate app folder, so pick either the Store app or Setup/Portable rather than keeping both installed.
+
 ## 📸 Screenshots
 
 <table>
@@ -50,7 +52,7 @@
 - **Live taskbar speeds:** See download and upload speeds right on your taskbar, in Bytes/s or Bits/s.
 - **Pick your network adapter:** Track all active connections automatically or watch just Wi-Fi, Ethernet, or a VPN.
 - **Fine-tune how speeds look:** Lock the unit, choose decimal digits, set the refresh rate (`1s` to `5s`), or turn on optional value animations.
-- **Quick right-click menu:** Change layout, labels, position, theme, unit, refresh rate, adapter, or visibility from the widget or tray icon.
+- **Quick right-click menu:** Change layout, labels, position, theme, unit, refresh rate, adapter, tray icon visibility, or widget visibility from the widget or tray icon.
 - **Built-in speed test:** Check Ping, Download, and Upload in one click, with Windows proxy support.
 - **Usage & speed history:** View recent hourly usage, daily totals, and past speed tests, or pause and clear history anytime.
 - **Customize with live preview:** Adjust layout, arrows or labels, font, size, opacity, spacing, pill style, and colors.
@@ -95,7 +97,7 @@ go vet ./...
 Use `--tray` to start silently in the taskbar and tray.
 
 <details>
-<summary>Project Structure &amp; MSIX Packaging</summary>
+<summary>Project Structure, Setup &amp; MSIX Packaging</summary>
 
 ```text
 WhatsMySpeed/
@@ -115,6 +117,12 @@ WhatsMySpeed/
 ├── build.ps1               # Build standalone WhatsMySpeed.exe
 ├── build-setup.ps1         # Build Windows Setup installer (requires Inno Setup 6)
 └── build-msix.ps1          # Build MSIX installer
+```
+
+Build the Windows Setup installer (requires Inno Setup 6):
+
+```powershell
+.\build-setup.ps1
 ```
 
 Build an MSIX package:
