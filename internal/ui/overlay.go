@@ -90,6 +90,7 @@ type App struct {
 	gdipToken           uintptr
 	fontFamily          string
 	hostHWND            uintptr
+	hostHWNDAtomic      atomic.Uintptr
 	hwnd                uintptr
 	attachedParent      uintptr
 	userClosing         bool
@@ -144,6 +145,10 @@ type App struct {
 	lastTrayDPI                 uint32
 	startupSettleUntil          time.Time
 	syncPending                 atomic.Bool
+	recoverPending              atomic.Bool
+	historyEnabledAtomic        atomic.Bool
+	lastCloakRecreateAt         time.Time
+	cloakRecreateCount          int
 
 	metrics layoutMetrics
 
@@ -205,13 +210,15 @@ func NewApp(cfg config.Config, cfgPath string, monitor *network.Monitor, openOnS
 		monitor.SetTargetAdapter(norm.NetworkAdapter)
 	}
 	histStore, _ := history.NewStore(history.PathFromConfig(cfgPath))
-	return &App{
+	app := &App{
 		cfg:         norm,
 		cfgPath:     cfgPath,
 		monitor:     monitor,
 		history:     histStore,
 		openOnStart: openOnStart,
 	}
+	app.historyEnabledAtomic.Store(norm.HistoryEnabled)
+	return app
 }
 
 func (a *App) saveSupportPromptSchedule(next config.Config) {
@@ -273,8 +280,9 @@ func (a *App) Run() error {
 
 	a.startupSettleUntil = time.Now().Add(20 * time.Second)
 	globalTrayProbe.Start(func() {
-		if a.hostHWND != 0 && a.syncPending.CompareAndSwap(false, true) {
-			_, _, _ = procPostMessageW.Call(a.hostHWND, wmSyncOverlay, 0, 0)
+		host := a.hostHWNDAtomic.Load()
+		if host != 0 && a.syncPending.CompareAndSwap(false, true) {
+			_, _, _ = procPostMessageW.Call(host, wmSyncOverlay, 0, 0)
 		}
 	})
 	defer globalTrayProbe.Stop()
@@ -307,25 +315,14 @@ func (a *App) Run() error {
 		)
 		if h != 0 {
 			a.displayPowerNotify = h
-			defer func() {
-				if a.displayPowerNotify != 0 && procUnregisterPowerSettingNotification.Find() == nil {
-					_, _, _ = procUnregisterPowerSettingNotification.Call(a.displayPowerNotify)
-					a.displayPowerNotify = 0
-				}
-			}()
 		}
 	}
 	if procWTSRegisterSessionNotification.Find() == nil {
 		if ok, _, _ := procWTSRegisterSessionNotification.Call(a.hostHWND, notifyForThisSession); ok != 0 {
 			a.wtsRegistered = true
-			defer func() {
-				if a.wtsRegistered && a.hostHWND != 0 && procWTSUnRegisterSessionNotification.Find() == nil {
-					_, _, _ = procWTSUnRegisterSessionNotification.Call(a.hostHWND)
-					a.wtsRegistered = false
-				}
-			}()
 		}
 	}
+	defer a.cleanupHostRegistrations()
 
 	_, _, _ = procSetTimer.Call(a.hostHWND, timerSampleID, uintptr(a.sampleIntervalMs()), 0)
 	defer procKillTimer.Call(a.hostHWND, timerSampleID)
@@ -387,7 +384,39 @@ func (a *App) createHostWindow() error {
 		return fmt.Errorf("CreateWindowExW host failed: %w", callErr)
 	}
 	a.hostHWND = hwnd
+	a.hostHWNDAtomic.Store(hwnd)
 	return nil
+}
+
+func (a *App) cleanupHostRegistrations() {
+	if a.displayPowerNotify != 0 && procUnregisterPowerSettingNotification.Find() == nil {
+		_, _, _ = procUnregisterPowerSettingNotification.Call(a.displayPowerNotify)
+		a.displayPowerNotify = 0
+	}
+	if a.wtsRegistered && a.hostHWND != 0 && procWTSUnRegisterSessionNotification.Find() == nil {
+		_, _, _ = procWTSUnRegisterSessionNotification.Call(a.hostHWND)
+		a.wtsRegistered = false
+	}
+}
+
+func (a *App) isOverlayHealthyForCurrentTaskbar() bool {
+	if a.cfg.DisplayMode == config.ModeHide {
+		return false
+	}
+	if a.hwnd == 0 || !a.isVisible || !isWindowActuallyVisible(a.hwnd) || isWindowCloaked(a.hwnd) {
+		return false
+	}
+	info := QueryTaskbarInfoWithExclusion(a.hwnd)
+	if !info.Valid || info.TaskbarHidden || info.TaskbarHWND == 0 {
+		return false
+	}
+	if a.taskbarHWND != info.TaskbarHWND || a.currentDPI != info.DPI || !a.hasPos {
+		return false
+	}
+	if !a.lastMonitorRect.Empty() && !info.MonitorRect.Empty() && a.lastMonitorRect != info.MonitorRect {
+		return false
+	}
+	return true
 }
 
 func (a *App) createWindow() error {
@@ -529,13 +558,21 @@ func (a *App) handleMessage(hwnd uintptr, message uint32, wParam, lParam uintptr
 			if a.hostHWND != 0 {
 				_, _, _ = procKillTimer.Call(a.hostHWND, timerWakeRecoverID)
 			}
-			a.recoverOverlayAndTaskbar(true, 0, false)
+			if !a.isOverlayHealthyForCurrentTaskbar() {
+				a.recoverOverlayAndTaskbar(true, 0, false)
+			} else if a.tray != nil && !a.cfg.HideTrayIcon && !a.tray.added {
+				a.refreshEnvironment(true)
+			}
 			a.updateTrayTooltip()
 		case timerDisplaySettleID:
 			if a.hostHWND != 0 {
 				_, _, _ = procKillTimer.Call(a.hostHWND, timerDisplaySettleID)
 			}
-			a.recoverOverlayAndTaskbar(true, 0, false)
+			if !a.isOverlayHealthyForCurrentTaskbar() {
+				a.recoverOverlayAndTaskbar(true, 0, false)
+			} else if a.tray != nil && !a.cfg.HideTrayIcon && !a.tray.added {
+				a.refreshEnvironment(true)
+			}
 			a.updateTrayTooltip()
 		case timerTooltipID:
 			_, _, _ = procKillTimer.Call(a.hostHWND, timerTooltipID)
@@ -562,6 +599,15 @@ func (a *App) handleMessage(hwnd uintptr, message uint32, wParam, lParam uintptr
 
 	case wmShowDashboard:
 		a.OpenSettingsWindow(false)
+		return 0
+
+	case wmRecoverOverlay:
+		a.recoverPending.Store(false)
+		a.recoverOverlayAndTaskbar(false, 15*time.Second, true)
+		a.syncTooltipOnTick()
+		if a.settings != nil {
+			a.settings.RefreshAppearance()
+		}
 		return 0
 
 	case wmSetCursor:
@@ -703,7 +749,24 @@ func (a *App) handleMessage(hwnd uintptr, message uint32, wParam, lParam uintptr
 		}
 		return 0
 
-	case wmDisplayChange, wmDpiChanged, wmDpiChangedAfterParent, wmDwmCompositionChanged:
+	case wmDisplayChange, wmDwmCompositionChanged:
+		if hwnd != a.hostHWND {
+			return 0
+		}
+		a.recoverOverlayAndTaskbar(false, 15*time.Second, true)
+		a.syncTooltipOnTick()
+		if a.settings != nil {
+			a.settings.RefreshAppearance()
+		}
+		return 0
+
+	case wmDpiChanged, wmDpiChangedAfterParent:
+		if hwnd != a.hostHWND && a.hostHWND != 0 {
+			if a.recoverPending.CompareAndSwap(false, true) {
+				_, _, _ = procPostMessageW.Call(a.hostHWND, wmRecoverOverlay, 0, 0)
+			}
+			return 0
+		}
 		a.recoverOverlayAndTaskbar(false, 15*time.Second, true)
 		a.syncTooltipOnTick()
 		if a.settings != nil {
@@ -712,6 +775,9 @@ func (a *App) handleMessage(hwnd uintptr, message uint32, wParam, lParam uintptr
 		return 0
 
 	case wmWTSSessionChange:
+		if hwnd != a.hostHWND {
+			return 0
+		}
 		if wParam == wtsSessionUnlock || wParam == wtsConsoleConnect || wParam == wtsRemoteConnect {
 			a.recoverOverlayAndTaskbar(true, 15*time.Second, true)
 			a.updateTrayTooltip()
@@ -723,6 +789,9 @@ func (a *App) handleMessage(hwnd uintptr, message uint32, wParam, lParam uintptr
 		return 0
 
 	case wmSettingChange:
+		if hwnd != a.hostHWND {
+			return 0
+		}
 		if wParam == spiSetWorkArea {
 			a.recoverOverlayAndTaskbar(false, 15*time.Second, true)
 		} else {
@@ -739,6 +808,9 @@ func (a *App) handleMessage(hwnd uintptr, message uint32, wParam, lParam uintptr
 		return 0
 
 	case wmPowerBroadcast:
+		if hwnd != a.hostHWND {
+			return 1
+		}
 		if wParam == pbtApmSuspend {
 			if a.hostHWND != 0 {
 				_, _, _ = procKillTimer.Call(a.hostHWND, timerWakeRecoverID)
@@ -798,6 +870,7 @@ func (a *App) handleMessage(hwnd uintptr, message uint32, wParam, lParam uintptr
 			if a.hwnd != 0 {
 				_, _, _ = procDestroyWindow.Call(a.hwnd)
 			}
+			a.cleanupHostRegistrations()
 			if a.hostHWND != 0 {
 				_, _, _ = procDestroyWindow.Call(a.hostHWND)
 			}
@@ -820,6 +893,7 @@ func (a *App) handleMessage(hwnd uintptr, message uint32, wParam, lParam uintptr
 		if a.hwnd != 0 {
 			_, _, _ = procDestroyWindow.Call(a.hwnd)
 		}
+		a.cleanupHostRegistrations()
 		if a.hostHWND != 0 {
 			_, _, _ = procDestroyWindow.Call(a.hostHWND)
 		}
@@ -838,7 +912,9 @@ func (a *App) handleMessage(hwnd uintptr, message uint32, wParam, lParam uintptr
 			return 0
 		}
 		if hwnd == a.hostHWND {
+			a.cleanupHostRegistrations()
 			a.hostHWND = 0
+			a.hostHWNDAtomic.Store(0)
 			_, _, _ = procPostQuitMessage.Call(0)
 			return 0
 		}
@@ -1572,6 +1648,7 @@ func (a *App) measureColumns(dpi uint32, fontPx, unitFontPx, iconSize int32) (in
 	if st != 0 || bmp == 0 {
 		return fallbackInd, fallbackVal, fallbackUnit
 	}
+	defer runtime.KeepAlive(buf)
 	defer procGdipDisposeImage.Call(bmp)
 
 	var gfx uintptr
@@ -1665,7 +1742,7 @@ func (a *App) measureColumns(dpi uint32, fontPx, unitFontPx, iconSize int32) (in
 
 	unitFont := font
 	if unitFontPx > 0 && unitFontPx != fontPx {
-		if sf, sErr := gpCreateFontPx(screenDC, fontFace, unitFontPx, fontWeight); sErr == nil {
+		if sf, sErr := gpCreateFontPxStyled(screenDC, fontFace, unitFontPx, fontWeight, a.cfg.FontItalic); sErr == nil {
 			unitFont = sf
 			defer procGdipDeleteFont.Call(sf)
 		}
@@ -1765,9 +1842,10 @@ func (a *App) attachToTaskbar(taskbarHWND uintptr) {
 	}
 	if taskbarHWND == 0 {
 		if a.attachedParent != 0 {
-			_, _, _ = procSetParent.Call(a.hwnd, 0)
+			// Clear WS_CHILD and restore WS_POPUP before detaching per MSDN SetParent guidance.
 			setWindowStyle(a.hwnd, (getWindowStyle(a.hwnd)&^wsChild)|wsPopup)
 			setWindowExStyle(a.hwnd, getWindowExStyle(a.hwnd)|wsExTopmost)
+			_, _, _ = procSetParent.Call(a.hwnd, 0)
 			_, _, _ = procSetWindowPos.Call(
 				a.hwnd,
 				hwndTopmost,
@@ -1801,9 +1879,9 @@ func (a *App) attachToTaskbar(taskbarHWND uintptr) {
 	}
 
 	// Fallback cleanly to an independent topmost popup if SetParent is denied.
-	_, _, _ = procSetParent.Call(a.hwnd, 0)
 	setWindowStyle(a.hwnd, (getWindowStyle(a.hwnd)&^wsChild)|wsPopup)
 	setWindowExStyle(a.hwnd, getWindowExStyle(a.hwnd)|wsExTopmost)
+	_, _, _ = procSetParent.Call(a.hwnd, 0)
 	_, _, _ = procSetWindowPos.Call(
 		a.hwnd,
 		hwndTopmost,
@@ -2013,7 +2091,7 @@ func (a *App) moveDraggedOverlayToScreen(x, y int32) {
 	}
 	paintX, paintY := x, y
 	if a.attachedParent != 0 {
-		if cx, cy, ok := screenToClientPoint(a.attachedParent, x, y); ok {
+		if cx, cy, ok := mapScreenRectToClientOrigin(a.attachedParent, x, y, a.metrics.width, a.metrics.height); ok {
 			paintX, paintY = cx, cy
 		} else if !a.dragTaskbarRect.Empty() {
 			paintX = x - a.dragTaskbarRect.Left
@@ -2089,6 +2167,9 @@ func (a *App) positionOverlay(repaint bool) {
 			if !a.ensureOverlayWindow() {
 				return
 			}
+			if info.DPI != a.currentDPI || info.TaskbarRect.Width() != a.lastTaskbarWidth || info.TaskbarRect.Height() != a.lastTaskbarHeight {
+				a.refreshEnvironment(false)
+			}
 		}
 		a.lastTaskbarRect = info.TaskbarRect
 		if !info.MonitorRect.Empty() {
@@ -2159,14 +2240,33 @@ func (a *App) positionOverlay(repaint bool) {
 			attachHWND = 0
 		}
 	}
-	if a.hwnd != 0 && (isWindowCloaked(a.hwnd) || (a.attachedParent != 0 && (getWindowStyle(a.hwnd)&wsChild) == 0)) {
-		a.recreateOverlayWindow()
-		if !a.ensureOverlayWindow() {
-			return
+	if a.hwnd != 0 {
+		cloaked := isWindowCloaked(a.hwnd)
+		if !cloaked {
+			a.cloakRecreateCount = 0
 		}
-		a.lastTaskbarRect = info.TaskbarRect
-		if !info.MonitorRect.Empty() {
-			a.lastMonitorRect = info.MonitorRect
+		lostChildStyle := a.attachedParent != 0 && (getWindowStyle(a.hwnd)&wsChild) == 0
+		shouldRecreateCloaked := cloaked &&
+			!(info.TaskbarHWND != 0 && isWindowCloaked(info.TaskbarHWND)) &&
+			a.cloakRecreateCount < 5 &&
+			(a.lastCloakRecreateAt.IsZero() || time.Since(a.lastCloakRecreateAt) >= time.Second)
+		if shouldRecreateCloaked || lostChildStyle {
+			savedFallback := a.forcePopupFallbackForParent
+			if shouldRecreateCloaked {
+				a.lastCloakRecreateAt = time.Now()
+				a.cloakRecreateCount++
+			}
+			a.recreateOverlayWindow()
+			if shouldRecreateCloaked {
+				a.forcePopupFallbackForParent = savedFallback
+			}
+			if !a.ensureOverlayWindow() {
+				return
+			}
+			a.lastTaskbarRect = info.TaskbarRect
+			if !info.MonitorRect.Empty() {
+				a.lastMonitorRect = info.MonitorRect
+			}
 		}
 	}
 	a.attachToTaskbar(attachHWND)
@@ -2175,7 +2275,7 @@ func (a *App) positionOverlay(repaint bool) {
 	zAfter := hwndTopmost
 	aboveTarget := info.TaskbarHWND == 0 || isWindowAbove(a.hwnd, info.TaskbarHWND)
 	if a.attachedParent != 0 {
-		if cx, cy, ok := screenToClientPoint(a.attachedParent, x, y); ok {
+		if cx, cy, ok := mapScreenRectToClientOrigin(a.attachedParent, x, y, a.metrics.width, a.metrics.height); ok {
 			paintX, paintY = cx, cy
 		} else {
 			paintX = x - info.TaskbarRect.Left
@@ -2282,7 +2382,11 @@ func winEventProc(hWinEventHook, event, hwnd, idObject, idChild, idEventThread, 
 	activeAppMu.Lock()
 	app := activeApp
 	activeAppMu.Unlock()
-	if app == nil || app.hostHWND == 0 {
+	if app == nil {
+		return 0
+	}
+	host := app.hostHWNDAtomic.Load()
+	if host == 0 {
 		return 0
 	}
 
@@ -2301,7 +2405,7 @@ func winEventProc(hWinEventHook, event, hwnd, idObject, idChild, idEventThread, 
 	}
 
 	if app.syncPending.CompareAndSwap(false, true) {
-		_, _, _ = procPostMessageW.Call(app.hostHWND, wmSyncOverlay, 0, 0)
+		_, _, _ = procPostMessageW.Call(host, wmSyncOverlay, 0, 0)
 	}
 	return 0
 }
@@ -3331,6 +3435,7 @@ func (a *App) applyConfig(next config.Config, save bool) {
 	adapterChanged := next.NetworkAdapter != a.cfg.NetworkAdapter
 	sampleRateChanged := next.SampleRateSec != a.cfg.SampleRateSec
 	a.cfg = next
+	a.historyEnabledAtomic.Store(a.cfg.HistoryEnabled)
 	if save {
 		if a.cfgPath != "" {
 			_ = config.SaveTo(a.cfgPath, a.cfg)

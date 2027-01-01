@@ -5984,3 +5984,46 @@ func TestPowerSessionAndDwmRecovery(t *testing.T) {
 		}
 	}
 }
+
+func TestMenuPositionClampingAndDisabledSubmenuAndConfirmGuard(t *testing.T) {
+	// 1. Wide menu must clamp left edge inside monitor bounds rather than clipping off-screen.
+	mon := rect{Left: 0, Top: 0, Right: 400, Bottom: 800}
+	mx, _ := computeMainMenuPos(point{X: 350, Y: 700}, 600, 200, mon, 96)
+	if mx < mon.Left+4 {
+		t.Fatalf("computeMainMenuPos clipped left edge: x=%d mon=%+v", mx, mon)
+	}
+	sx, _ := computeSubmenuPos(rect{Left: 100, Top: 100, Right: 300, Bottom: 300}, rect{Left: 0, Top: 0, Right: 200, Bottom: 30}, 600, 200, mon, 4, 96)
+	if sx < mon.Left+4 {
+		t.Fatalf("computeSubmenuPos clipped left edge: x=%d mon=%+v", sx, mon)
+	}
+
+	// 2. Disabled submenu parent must not open.
+	sess := &popupMenuSession{
+		levels: []*popupMenuLevel{{
+			items: []menuItemSpec{{
+				text:     "Disabled Parent",
+				disabled: true,
+				children: []menuItemSpec{{id: 1, text: "Child"}},
+			}},
+		}},
+	}
+	sess.openSubmenuAtDepth(0, 0, false)
+	if len(sess.levels) != 1 {
+		t.Fatalf("expected disabled submenu parent to stay closed, got %d levels", len(sess.levels))
+	}
+
+	// 3. Releasing mouse over actConfirmYes without pressing it must not execute the destructive action.
+	cfg := config.Default()
+	cfg.DisplayMode = config.ModeHide
+	app := NewApp(cfg, filepath.Join(t.TempDir(), "config.json"), network.NewMonitor(), false)
+	sw := NewSettingsWindow(app)
+	sw.pendingConfirm = confirmClearHistory
+	yesBounds := rect{Left: 10, Top: 10, Right: 100, Bottom: 40}
+	sw.controls = []uiControl{{action: actConfirmYes, bounds: yesBounds}}
+	sw.setPressedTarget(actConfirmNo, "")
+	lParam := uintptr(uint16(20)) | (uintptr(uint16(20)) << 16)
+	sw.handleMessage(wmLButtonUp, 0, lParam)
+	if sw.pendingConfirm != confirmClearHistory {
+		t.Fatalf("expected mismatched mouse release to ignore actConfirmYes, pendingConfirm=%v", sw.pendingConfirm)
+	}
+}

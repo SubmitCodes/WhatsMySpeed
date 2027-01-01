@@ -25,6 +25,9 @@ func acquireSingleInstance() (windows.Handle, bool) {
 	}
 	h, err := windows.CreateMutex(nil, false, namePtr)
 	if err != nil && err != windows.ERROR_ALREADY_EXISTS {
+		if err == windows.ERROR_ACCESS_DENIED {
+			return 0, false
+		}
 		return 0, true
 	}
 	if err == windows.ERROR_ALREADY_EXISTS {

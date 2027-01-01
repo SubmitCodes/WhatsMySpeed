@@ -2,6 +2,7 @@ package speedtest
 
 import (
 	"net/http"
+	"net/url"
 	"testing"
 )
 
@@ -89,5 +90,45 @@ func TestResolveProxyRespectsEnvAndLoopback(t *testing.T) {
 	uBypassed, err := resolveProxy(reqPub)
 	if err != nil || uBypassed != nil {
 		t.Fatalf("expected NO_PROXY wildcard to bypass proxy, got u=%v err=%v", uBypassed, err)
+	}
+}
+
+func TestEnvProxyNoProxyHandledAndTokenNormalization(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("ALL_PROXY", "")
+	t.Setenv("NO_PROXY", "cloudflare.com")
+
+	target, _ := url.Parse("https://speed.cloudflare.com/__down")
+	u, handled, err := resolveEnvProxy(target)
+	if err != nil || u != nil || !handled {
+		t.Fatalf("expected bare-domain NO_PROXY to be handled without OS fallback, got u=%v handled=%v err=%v", u, handled, err)
+	}
+
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("HTTPS_PROXY", "DIRECT")
+	u, handled, err = resolveEnvProxy(target)
+	if err != nil || u != nil || !handled {
+		t.Fatalf("expected DIRECT env proxy to be handled without OS fallback, got u=%v handled=%v err=%v", u, handled, err)
+	}
+
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"socks://127.0.0.1:1080", "socks5://127.0.0.1:1080"},
+		{"SOCKS5H 127.0.0.1:1080", "socks5h://127.0.0.1:1080"},
+		{"PROXY http://127.0.0.1:8080", "http://127.0.0.1:8080"},
+	} {
+		got, gErr := parseProxyToken(tc.raw, "http")
+		if gErr != nil || got == nil || got.String() != tc.want {
+			t.Fatalf("parseProxyToken(%q) = (%v, %v), want %q", tc.raw, got, gErr, tc.want)
+		}
+	}
+
+	if !shouldBypassProxyWithOptions("speed.cloudflare.com", "cloudflare.com:443", true) {
+		t.Fatal("expected bare-domain host:port NO_PROXY rule to match subdomain")
+	}
+	if !shouldBypassProxyWithOptions("::ffff:10.1.2.3", "10.0.0.0/8", true) {
+		t.Fatal("expected IPv4-mapped IPv6 address to match IPv4 CIDR bypass rule")
 	}
 }

@@ -2,6 +2,7 @@ package ui
 
 import (
 	"math"
+	"runtime"
 	"sync"
 	"unsafe"
 
@@ -117,7 +118,7 @@ func resolveMenuPalette(cfg config.Config) menuPalette {
 			muted:     sep,
 			hoverBG:   colorrefToARGB(uint32(hiCR)),
 			hoverText: colorrefToARGB(uint32(hiTxtCR)),
-			accent:    colorrefToARGB(uint32(hiTxtCR)),
+			accent:    colorrefToARGB(uint32(txtCR)),
 			separator: sep,
 		}
 	}
@@ -167,6 +168,7 @@ func measurePopupMenu(items []menuItemSpec, dpi uint32, fontName string) menuLay
 	buf := make([]byte, 16)
 	st, _, _ := procGdipCreateBitmapFromScan0.Call(2, 2, 8, gpPixelFormat32bppPARGB, uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&bmp)))
 	if st == 0 && bmp != 0 {
+		defer runtime.KeepAlive(buf)
 		defer procGdipDisposeImage.Call(bmp)
 		st2, _, _ := procGdipGetImageGraphicsContext.Call(bmp, uintptr(unsafe.Pointer(&gfx)))
 		if st2 == 0 && gfx != 0 {
@@ -235,11 +237,11 @@ func computeMainMenuPos(anchor point, winW, winH int32, mon rect, dpi uint32) (i
 	if x+winW > mon.Right-margin {
 		x = anchor.X - winW
 	}
-	if x < mon.Left+margin {
-		x = mon.Left + margin
-	}
 	if x+winW > mon.Right-margin {
 		x = mon.Right - margin - winW
+	}
+	if x < mon.Left+margin {
+		x = mon.Left + margin
 	}
 	if y+winH > mon.Bottom-margin {
 		y = mon.Bottom - margin - winH
@@ -257,11 +259,11 @@ func computeSubmenuPos(parentWinRect, itemLocalRect rect, subW, subH int32, mon 
 	if x+subW > mon.Right-margin {
 		x = parentWinRect.Left - subW + overlap
 	}
-	if x < mon.Left+margin {
-		x = mon.Left + margin
-	}
 	if x+subW > mon.Right-margin {
 		x = mon.Right - margin - subW
+	}
+	if x < mon.Left+margin {
+		x = mon.Left + margin
 	}
 
 	y := parentWinRect.Top + itemLocalRect.Top - padY
@@ -352,7 +354,9 @@ func drawPopupMenuLevel(gfx uintptr, lvl *popupMenuLevel, pal menuPalette, dpi u
 			cy := top + rowH/2
 			checkColor := pal.accent
 			if it.disabled {
-				checkColor = scaleARGBAlpha(pal.accent, 0.45)
+				checkColor = pal.muted
+			} else if highlighted {
+				checkColor = pal.hoverText
 			}
 			if bIcon, err := gpCreateSolidBrush(checkColor); err == nil {
 				if it.isRadio {
@@ -659,7 +663,7 @@ func (s *popupMenuSession) openSubmenuAtDepth(depth, idx int, selectFirst bool) 
 		return
 	}
 	spec := parent.items[idx]
-	if len(spec.children) == 0 {
+	if spec.disabled || len(spec.children) == 0 {
 		return
 	}
 	if depth+1 < len(s.levels) && parent.openSubIdx == idx {
@@ -843,11 +847,14 @@ func popupMenuWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uint
 		idx := lvl.hitTest(y)
 		if idx >= 0 {
 			spec := lvl.items[idx]
+			if spec.isSep || spec.disabled {
+				return 0
+			}
 			if len(spec.children) > 0 {
 				sess.openSubmenuAtDepth(depth, idx, false)
 				return 0
 			}
-			if !spec.isSep && !spec.disabled && spec.id != 0 {
+			if spec.id != 0 {
 				sess.chosenID = spec.id
 				sess.dismiss()
 			}
@@ -867,7 +874,7 @@ func popupMenuWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uint
 				sess.closeFromDepth(len(sess.levels) - 1)
 			}
 		case vkRight:
-			if top, topDepth := sess.topLevel(); top != nil && top.hoveredIdx >= 0 && len(top.items[top.hoveredIdx].children) > 0 {
+			if top, topDepth := sess.topLevel(); top != nil && top.hoveredIdx >= 0 && !top.items[top.hoveredIdx].disabled && len(top.items[top.hoveredIdx].children) > 0 {
 				sess.openSubmenuAtDepth(topDepth, top.hoveredIdx, true)
 			}
 		case vkUp:
@@ -881,9 +888,12 @@ func popupMenuWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uint
 		case vkReturn, vkSpace:
 			if top, topDepth := sess.topLevel(); top != nil && top.hoveredIdx >= 0 && top.hoveredIdx < len(top.items) {
 				spec := top.items[top.hoveredIdx]
+				if spec.isSep || spec.disabled {
+					return 0
+				}
 				if len(spec.children) > 0 {
 					sess.openSubmenuAtDepth(topDepth, top.hoveredIdx, true)
-				} else if !spec.isSep && !spec.disabled && spec.id != 0 {
+				} else if spec.id != 0 {
 					sess.chosenID = spec.id
 					sess.dismiss()
 				}

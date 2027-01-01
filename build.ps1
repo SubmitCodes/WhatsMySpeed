@@ -27,6 +27,8 @@ if ($windres) {
     } finally {
         Pop-Location
     }
+} else {
+    Write-Warning "x86_64-w64-mingw32-windres not found; reusing existing cmd\whatsmyspeed\rsrc_windows_amd64.syso."
 }
 
 Write-Host "Building $Out..."

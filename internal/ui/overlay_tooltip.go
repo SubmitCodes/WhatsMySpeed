@@ -3,6 +3,7 @@ package ui
 import (
 	"fmt"
 	"math"
+	"runtime"
 	"strings"
 	"sync"
 	"unsafe"
@@ -145,8 +146,24 @@ func tooltipSubclassProc(hwnd, message, wParam, lParam uintptr) uintptr {
 
 	case wmThemeChanged:
 		res, _, _ := procCallWindowProcW.Call(prev, hwnd, message, wParam, lParam)
+		wasHC := tt.lastHC
 		_, _, hc := resolveNativeTooltipThemeName(tt.lastTheme)
 		tt.canCustomDraw = tt.probeCustomDrawSupport(hc)
+		if hc && !wasHC {
+			tt.applyTheme(tt.lastTheme)
+			tt.customBoundsActive = false
+			text := formatNativeOverlayTooltip(tt.lastDown, tt.lastUp)
+			if txtPtr, err := windows.UTF16PtrFromString(text); err == nil {
+				ti := ttToolInfoW{
+					CbSize:   ttToolInfoV2Size,
+					Hwnd:     tt.ownerHWND,
+					UID:      tt.ownerHWND,
+					LpszText: txtPtr,
+				}
+				_, _, _ = procSendMessageW.Call(tt.hwnd, ttmUpdateTipTextW, 0, uintptr(unsafe.Pointer(&ti)))
+				tt.lastText = text
+			}
+		}
 		if tt.useCustomPaint() {
 			tt.clearStaleWindowRgn()
 			_, _, _ = procInvalidateRect.Call(hwnd, 0, 0)
@@ -379,6 +396,7 @@ func measureTooltipLayout(dpi uint32, fontName, downStr, upStr string) (tooltipL
 	if st != 0 || bmp == 0 {
 		return tooltipLayout{}, false
 	}
+	defer runtime.KeepAlive(buf)
 	defer procGdipDisposeImage.Call(bmp)
 
 	var gfx uintptr

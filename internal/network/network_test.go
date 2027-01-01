@@ -845,3 +845,25 @@ func TestMonitorSampleDiscardsStaleTargetChange(t *testing.T) {
 		t.Fatalf("expected stale sample discarded without initializing baseline, got sample=%+v init=%v len=%d", s, m.initialized, len(m.lastByLUID))
 	}
 }
+
+func TestMonitorSampleDiscardsStaleABAAndReset(t *testing.T) {
+	now := time.Unix(1700000000, 0)
+	var m *Monitor
+	m = &Monitor{
+		targetGUID: "{A-1111}",
+		lastByLUID: make(map[uint64]interfaceCounters),
+		nowFn:      func() time.Time { return now },
+		readTargetFn: func(target string) ([]interfaceCounters, error) {
+			m.SetTargetAdapter("{B-2222}")
+			m.SetTargetAdapter("{A-1111}")
+			return []interfaceCounters{{luid: 1, inOctets: 99999}}, nil
+		},
+	}
+	s, err := m.Sample()
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if s.DownloadBytesPerSec != 0 || m.initialized || len(m.lastByLUID) != 0 {
+		t.Fatalf("expected ABA target switch to discard stale sample, got sample=%+v init=%v", s, m.initialized)
+	}
+}

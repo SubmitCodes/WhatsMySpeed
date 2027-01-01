@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf16"
 )
 
 const (
@@ -506,16 +508,36 @@ func NormalizeFontSize(sz int) int {
 }
 
 // NormalizeFontFamily trims and normalizes an overlay font family name (empty means Auto).
+// NormalizeFontFamily trims whitespace, removes control characters (including NUL),
+// maps empty/"auto" to "", and caps the result to MaxFontFamilyLen UTF-16 code units
+// to fit Win32 LOGFONTW.lfFaceName.
 func NormalizeFontFamily(family string) string {
-	trimmed := strings.TrimSpace(family)
+	var b strings.Builder
+	b.Grow(len(family))
+	for _, r := range family {
+		if unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	trimmed := strings.TrimSpace(b.String())
 	if trimmed == "" || strings.EqualFold(trimmed, "auto") {
 		return ""
 	}
-	runes := []rune(trimmed)
-	if len(runes) > MaxFontFamilyLen {
-		return strings.TrimSpace(string(runes[:MaxFontFamilyLen]))
+	var out strings.Builder
+	units := 0
+	for _, r := range trimmed {
+		uLen := utf16.RuneLen(r)
+		if uLen < 0 {
+			continue
+		}
+		if units+uLen > MaxFontFamilyLen {
+			break
+		}
+		out.WriteRune(r)
+		units += uLen
 	}
-	return trimmed
+	return strings.TrimSpace(out.String())
 }
 
 // NormalizeAdapterGUID trims and normalizes an adapter GUID string, returning "" for Auto mode.
@@ -745,6 +767,10 @@ func SaveTo(path string, cfg Config) error {
 		_ = tmpFile.Close()
 		return fmt.Errorf("write temp config: %w", err)
 	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return fmt.Errorf("sync temp config: %w", err)
+	}
 	if err := tmpFile.Close(); err != nil {
 		return fmt.Errorf("close temp config: %w", err)
 	}
@@ -779,8 +805,9 @@ func hasAllConfigKeys(raw map[string]json.RawMessage) bool {
 }
 
 // LoadAndSyncStartup loads preferences from path (or the default %APPDATA%\WhatsMySpeed\config.json
-// when empty), creates/upgrades missing config fields while preserving any pre-existing Windows Run
-// entry on upgrade, and keeps HKCU\...\Run synchronized with start_with_windows.
+// when empty), creates/upgrades missing config fields (defaulting missing start_with_windows to true),
+// backs up corrupt JSON before falling back to defaults, and keeps startup registration synchronized
+// with start_with_windows.
 func LoadAndSyncStartup(path string) (Config, error) {
 	if path == "" {
 		resolved, err := ConfigPath()
@@ -815,6 +842,9 @@ func LoadAndSyncStartup(path string) (Config, error) {
 	parsed := Default()
 	cleanData := bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 	if err := json.Unmarshal(cleanData, &parsed); err != nil {
+		if len(bytes.TrimSpace(cleanData)) > 0 {
+			_ = os.WriteFile(path+".bak", data, 0o644)
+		}
 		fallback := Default()
 		if enabled, rErr := queryAutoStart(); rErr == nil {
 			fallback.StartWithWindows = enabled

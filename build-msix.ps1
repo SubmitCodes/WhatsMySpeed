@@ -36,7 +36,10 @@ function Find-WindowsSdkTool([string]$toolName) {
     $kitsBin = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
     if (Test-Path $kitsBin) {
         $match = Get-ChildItem $kitsBin -Directory -ErrorAction SilentlyContinue |
-            Sort-Object Name -Descending |
+            Sort-Object {
+                $v = $null
+                if ([version]::TryParse($_.Name, [ref]$v)) { $v } else { [version]"0.0" }
+            } -Descending |
             ForEach-Object { Join-Path $_.FullName "x64\$toolName" } |
             Where-Object { Test-Path $_ } |
             Select-Object -First 1
@@ -47,7 +50,10 @@ function Find-WindowsSdkTool([string]$toolName) {
     if (Test-Path $nugetRoot) {
         $match = Get-ChildItem $nugetRoot -Recurse -Filter $toolName -ErrorAction SilentlyContinue |
             Where-Object { $_.FullName -match '\\x64\\' } |
-            Sort-Object FullName -Descending |
+            Sort-Object {
+                $v = $null
+                if ($_.FullName -match 'microsoft\.windows\.sdk\.buildtools\\([^\\]+)\\' -and [version]::TryParse($Matches[1], [ref]$v)) { $v } else { [version]"0.0" }
+            } -Descending |
             Select-Object -First 1
         if ($match) { return $match.FullName }
     }
@@ -74,6 +80,8 @@ function Ensure-WindowsSdkBuildTools([string]$pkgVersion) {
 
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = [System.IO.Compression.ZipFile]::OpenRead($nupkgPath)
+    $toolsPrefix = [System.IO.Path]::GetFullPath($toolsDir).TrimEnd('\') + [System.IO.Path]::DirectorySeparatorChar
+    $extractedBins = @()
     try {
         $extracted = 0
         foreach ($entry in $zip.Entries) {
@@ -81,25 +89,41 @@ function Ensure-WindowsSdkBuildTools([string]$pkgVersion) {
             $norm = $entry.FullName -replace '\\', '/'
             if ($norm -match '^bin/(?:[^/]+/)?x64/(.+)$') {
                 $relPath = $Matches[1] -replace '/', '\'
-                $destPath = Join-Path $toolsDir $relPath
+                $destPath = [System.IO.Path]::GetFullPath((Join-Path $toolsDir $relPath))
+                if (-not $destPath.StartsWith($toolsPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                    throw "Refusing to extract archive entry outside $toolsDir`: $($entry.FullName)"
+                }
                 $destParent = Split-Path $destPath -Parent
                 if (-not (Test-Path $destParent)) {
                     New-Item -ItemType Directory -Path $destParent -Force | Out-Null
                 }
                 [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $destPath, $true)
+                if ($destPath -match '\.(exe|dll)$') {
+                    $extractedBins += $destPath
+                }
                 $extracted++
             }
         }
         if ($extracted -eq 0) {
             throw "No x64 tools found inside Microsoft.Windows.SDK.BuildTools $pkgVersion"
         }
-        Write-Host ("Extracted {0} x64 SDK tool files into {1}" -f $extracted, $toolsDir)
+        foreach ($binPath in $extractedBins) {
+            $sig = Get-AuthenticodeSignature -FilePath $binPath
+            if ($sig.Status -ne 'Valid' -or -not $sig.SignerCertificate -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') {
+                Remove-Item -Path $toolsDir -Recurse -Force -ErrorAction SilentlyContinue
+                throw "Extracted SDK tool failed Authenticode verification: $binPath (status=$($sig.Status))"
+            }
+        }
+        Write-Host ("Extracted and verified {0} x64 SDK tool files into {1}" -f $extracted, $toolsDir)
     } finally {
         $zip.Dispose()
         Remove-Item $nupkgPath -ErrorAction SilentlyContinue
     }
 }
 
+if ($Version -notmatch '\A\d+\.\d+\.\d+\.0\z') {
+    throw "Invalid MSIX -Version '$Version'. Expected format X.Y.Z.0."
+}
 $stageDir = Join-Path $repoRoot "build\msix-staging"
 $assetsSrc = Join-Path $repoRoot "installer\msix\Assets"
 $manifestSrc = Join-Path $repoRoot "installer\msix\AppxManifest.xml"
@@ -145,16 +169,19 @@ if (-not (Find-WindowsSdkTool "makeappx.exe")) {
 
 # 5. Generate resources.pri via makepri.exe so scale/unplated tiles resolve cleanly
 $makePri = Find-WindowsSdkTool "makepri.exe"
-if ($makePri) {
-    $priConfig = Join-Path $repoRoot "build\priconfig.xml"
-    & $makePri createconfig /cf $priConfig /dq en-US /o | Out-Null
-    if ($LASTEXITCODE -eq 0) {
-        & $makePri new /pr $stageDir /cf $priConfig /mn $manifestOut /of (Join-Path $stageDir "resources.pri") /o | Out-Null
-        Remove-Item $priConfig -ErrorAction SilentlyContinue
-        if ($LASTEXITCODE -ne 0) { throw "makepri.exe failed with exit code $LASTEXITCODE" }
-        Write-Host "Generated resources.pri via $makePri"
-    }
+if (-not $makePri) {
+    throw "makepri.exe not found; cannot generate resources.pri for MSIX package."
 }
+$priConfig = Join-Path $repoRoot "build\priconfig.xml"
+& $makePri createconfig /cf $priConfig /dq en-US /o | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    Remove-Item $priConfig -ErrorAction SilentlyContinue
+    throw "makepri.exe createconfig failed with exit code $LASTEXITCODE"
+}
+& $makePri new /pr $stageDir /cf $priConfig /mn $manifestOut /of (Join-Path $stageDir "resources.pri") /o | Out-Null
+Remove-Item $priConfig -ErrorAction SilentlyContinue
+if ($LASTEXITCODE -ne 0) { throw "makepri.exe failed with exit code $LASTEXITCODE" }
+Write-Host "Generated resources.pri via $makePri"
 
 # 6. Pack into .msix via makeappx.exe
 $makeAppx = Find-WindowsSdkTool "makeappx.exe"
@@ -177,7 +204,12 @@ if ($SignSelf) {
         throw "signtool.exe not found in BuildTools; cannot self-sign $outPath"
     }
     $cert = Get-ChildItem Cert:\CurrentUser\My |
-        Where-Object { $_.Subject -eq $Publisher -and $_.NotAfter -gt (Get-Date).AddDays(7) } |
+        Where-Object {
+            $_.Subject -eq $Publisher -and
+            $_.HasPrivateKey -and
+            $_.NotAfter -gt (Get-Date).AddDays(7) -and
+            ($_.EnhancedKeyUsageList | Where-Object { $_.ObjectId -eq "1.3.6.1.5.5.7.3.3" })
+        } |
         Select-Object -First 1
     if (-not $cert) {
         $cert = New-SelfSignedCertificate -Type Custom -Subject $Publisher `

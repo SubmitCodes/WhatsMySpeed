@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -552,4 +553,112 @@ func TestMeasureUploadRollsBackOnFailure(t *testing.T) {
 			t.Fatalf("expected rolled-back zero accounting, got moved=%d mbps=%.2f", moved, mbps)
 		}
 	})
+}
+
+func TestRunMultiStreamPhaseMixedErrorTypes(t *testing.T) {
+	var seq atomic.Int32
+	_, _, _, err := runMultiStreamPhase(
+		context.Background(),
+		2*time.Second,
+		0,
+		2,
+		"empty",
+		nil,
+		func(phaseCtx context.Context, counter *phaseByteCounter, stagger time.Duration) error {
+			if seq.Add(1) == 1 {
+				return &url.Error{Op: "Post", URL: "http://example.invalid", Err: errors.New("boom")}
+			}
+			time.Sleep(15 * time.Millisecond)
+			return errors.New("download HTTP 503")
+		},
+	)
+	if err == nil {
+		t.Fatal("expected error from failing streams")
+	}
+}
+
+func TestRunMultiStreamPhaseWaitsBeforeFinalUpdate(t *testing.T) {
+	var (
+		finalCalled atomic.Bool
+		finalMbps   float64
+		finalBytes  int64
+	)
+	mbps, moved, _, err := runMultiStreamPhase(
+		context.Background(),
+		120*time.Millisecond,
+		0,
+		1,
+		"empty",
+		func(frac, m float64, movedBytes int64, _ []float64) {
+			if frac >= 1.0 {
+				finalCalled.Store(true)
+				finalMbps = m
+				finalBytes = movedBytes
+			}
+		},
+		func(phaseCtx context.Context, counter *phaseByteCounter, _ time.Duration) error {
+			counter.add(64 * 1024)
+			<-phaseCtx.Done()
+			// Simulate HTTP >= 400 rollback completing right after phaseCtx expires.
+			time.Sleep(25 * time.Millisecond)
+			counter.rollback(64*1024, 0)
+			return nil
+		},
+	)
+	if !finalCalled.Load() {
+		t.Fatal("expected final progress update")
+	}
+	if err == nil {
+		t.Fatal("expected empty error when all bytes were rolled back before wg.Wait()")
+	}
+	if moved != 0 || mbps != 0 || finalBytes != 0 || finalMbps != 0 {
+		t.Fatalf("mismatch after post-deadline rollback: moved=%d mbps=%.2f finalBytes=%d finalMbps=%.2f",
+			moved, mbps, finalBytes, finalMbps)
+	}
+}
+
+func TestPhaseByteCounterExtTotalRollback(t *testing.T) {
+	var ext atomic.Int64
+	c := &phaseByteCounter{extTotal: &ext}
+	if !c.add(1000) {
+		t.Fatal("expected pre-warmup add")
+	}
+	c.markWarmupDone()
+	if c.add(500) {
+		t.Fatal("expected post-warmup add")
+	}
+	c.rollback(1000, 200)
+	if got := c.load(); got != 300 || ext.Load() != 300 {
+		t.Fatalf("got load=%d ext=%d, want 300/300", got, ext.Load())
+	}
+	tot, base, done := c.snapshot()
+	if !done || tot != 300 || base != 0 {
+		t.Fatalf("unexpected snapshot: tot=%d base=%d done=%v", tot, base, done)
+	}
+}
+
+func TestMeasureDownloadStopsOnEmpty200(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	_, moved, _, err := measureDownload(context.Background(), Options{
+		BaseURL:          srv.URL,
+		DownloadDuration: 2 * time.Second,
+		Streams:          1,
+		DownloadBytes:    64 * 1024,
+		Client:           srv.Client(),
+	}, nil)
+	if err == nil {
+		t.Fatal("expected error for empty 200 download")
+	}
+	if moved != 0 {
+		t.Fatalf("moved = %d, want 0", moved)
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("expected capped 3 empty retries, got %d hits", hits.Load())
+	}
 }

@@ -53,6 +53,7 @@ func (w *SettingsWindow) isSupportPromptBlocked() bool {
 		w.adapterPickerOpen ||
 		w.valueAnimPickerOpen ||
 		w.activeSlider != actNone ||
+		w.colorPickerOpen ||
 		w.fontScrollDragging ||
 		w.adapterScrollDragging ||
 		w.valueAnimScrollDragging ||

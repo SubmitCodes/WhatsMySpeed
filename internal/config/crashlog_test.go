@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -61,5 +62,29 @@ func TestCrashLogPathAndWriteCapping(t *testing.T) {
 	}
 	if !strings.Contains(string(finalData), "final-marker") {
 		t.Fatal("expected newest crash entry to be preserved after capping")
+	}
+}
+
+func TestWriteCrashLogConcurrent(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "crash.log")
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for j := 0; j < 5; j++ {
+				if err := WriteCrashLog(logPath, AppVersion, "race", id*10+j, []byte("stack-line\n")); err != nil {
+					t.Errorf("WriteCrashLog failed: %v", err)
+				}
+			}
+		}(i)
+	}
+	wg.Wait()
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("ReadFile failed: %v", err)
+	}
+	if len(data) == 0 || len(data) > maxCrashLogBytes {
+		t.Fatalf("unexpected crash log size: %d", len(data))
 	}
 }

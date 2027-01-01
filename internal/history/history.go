@@ -1,6 +1,7 @@
 package history
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -132,14 +133,22 @@ func NewStore(path string) (*Store, error) {
 		if os.IsNotExist(err) {
 			return s, nil
 		}
+		// Never overwrite an unreadable history file on subsequent background flushes.
+		s.path = ""
 		return s, err
 	}
 	if len(data) == 0 {
 		return s, nil
 	}
+	cleanData := bytes.TrimPrefix(data, []byte{0xEF, 0xBB, 0xBF})
 
 	var raw persistedHistory
-	if err := json.Unmarshal(data, &raw); err != nil {
+	if err := json.Unmarshal(cleanData, &raw); err != nil {
+		if len(bytes.TrimSpace(cleanData)) > 0 {
+			if bakErr := os.WriteFile(path+".bak", data, 0o644); bakErr != nil {
+				s.path = ""
+			}
+		}
 		return s, err
 	}
 
@@ -352,13 +361,19 @@ func (s *Store) Snapshot(now time.Time) HistorySnapshot {
 		snap.TodayPeakUp = td.PeakUploadBps
 	}
 
+	hourCutoff := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, now.Location()).Add(-(MaxHourlyBuckets - 1) * time.Hour).Unix()
+	dayCutoff := localDayStart(now).AddDate(0, 0, -(MaxDailyBuckets - 1)).Unix()
 	for _, h := range hours {
-		snap.Total72hDown += h.DownloadBytes
-		snap.Total72hUp += h.UploadBytes
+		if h.StartUnix >= hourCutoff {
+			snap.Total72hDown += h.DownloadBytes
+			snap.Total72hUp += h.UploadBytes
+		}
 	}
 	for _, d := range days {
-		snap.Total90dDown += d.DownloadBytes
-		snap.Total90dUp += d.UploadBytes
+		if d.StartUnix >= dayCutoff {
+			snap.Total90dDown += d.DownloadBytes
+			snap.Total90dUp += d.UploadBytes
+		}
 	}
 	for _, t := range tests {
 		if t.DownloadMbps > snap.BestTestDown {
@@ -418,25 +433,27 @@ func (s *Store) flushAt(now time.Time) error {
 		Tests:   append([]TestRunEntry(nil), s.tests...),
 	}
 	sortTestsNewestFirst(payload.Tests)
+	prevFlush := s.lastFlush
 	s.dirty = false
 	s.lastFlush = now
 	s.mu.Unlock()
 
 	data, err := json.MarshalIndent(payload, "", "  ")
 	if err != nil {
-		s.markDirty()
+		s.restoreDirty(prevFlush)
 		return err
 	}
 	if err := writeAtomically(s.path, data); err != nil {
-		s.markDirty()
+		s.restoreDirty(prevFlush)
 		return err
 	}
 	return nil
 }
 
-func (s *Store) markDirty() {
+func (s *Store) restoreDirty(prevFlush time.Time) {
 	s.mu.Lock()
 	s.dirty = true
+	s.lastFlush = prevFlush
 	s.mu.Unlock()
 }
 
@@ -515,6 +532,10 @@ func writeAtomically(path string, data []byte) error {
 	}()
 
 	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		return err
 	}

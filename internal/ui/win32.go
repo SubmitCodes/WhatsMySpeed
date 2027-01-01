@@ -136,12 +136,16 @@ const (
 
 	nullRegion = 1
 	rgnError   = 0
+	rgnDiff    = 4
+
+	mdtEffectiveDPI = 0
 
 	wmTrayCallback    = wmApp + 1
 	wmSpeedTestUpdate = wmApp + 2
 	wmSyncOverlay     = wmApp + 3
 	wmShowDashboard   = wmApp + 4
 	wmUpdateCheckDone = wmApp + 5
+	wmRecoverOverlay  = wmApp + 6
 
 	swHide         = 0
 	swShowNormal   = 1
@@ -251,6 +255,7 @@ var (
 	modComdlg32 = windows.NewLazySystemDLL("comdlg32.dll")
 	modUxtheme  = windows.NewLazySystemDLL("uxtheme.dll")
 	modWtsapi32 = windows.NewLazySystemDLL("wtsapi32.dll")
+	modShcore   = windows.NewLazySystemDLL("shcore.dll")
 
 	procGetModuleHandleW              = modKernel32.NewProc("GetModuleHandleW")
 	procRtlMoveMemory                 = modKernel32.NewProc("RtlMoveMemory")
@@ -293,6 +298,7 @@ var (
 	procGetParent                     = modUser32.NewProc("GetParent")
 	procGetAncestor                   = modUser32.NewProc("GetAncestor")
 	procScreenToClient                = modUser32.NewProc("ScreenToClient")
+	procMapWindowPoints               = modUser32.NewProc("MapWindowPoints")
 	procGetWindowLongW                = modUser32.NewProc("GetWindowLongW")
 	procSetWindowLongW                = modUser32.NewProc("SetWindowLongW")
 	procSetWindowLongPtrW             = modUser32.NewProc("SetWindowLongPtrW")
@@ -332,6 +338,8 @@ var (
 	procWTSRegisterSessionNotification   = modWtsapi32.NewProc("WTSRegisterSessionNotification")
 	procWTSUnRegisterSessionNotification = modWtsapi32.NewProc("WTSUnRegisterSessionNotification")
 
+	procGetDpiForMonitor = modShcore.NewProc("GetDpiForMonitor")
+
 	procCreateCompatibleDC  = modGdi32.NewProc("CreateCompatibleDC")
 	procDeleteDC            = modGdi32.NewProc("DeleteDC")
 	procCreateDIBSection    = modGdi32.NewProc("CreateDIBSection")
@@ -340,6 +348,7 @@ var (
 	procDeleteObject        = modGdi32.NewProc("DeleteObject")
 	procBitBlt              = modGdi32.NewProc("BitBlt")
 	procCreateRectRgn       = modGdi32.NewProc("CreateRectRgn")
+	procCombineRgn          = modGdi32.NewProc("CombineRgn")
 	procRectInRegion        = modGdi32.NewProc("RectInRegion")
 	procEnumFontFamiliesExW = modGdi32.NewProc("EnumFontFamiliesExW")
 
@@ -873,6 +882,21 @@ func parseConsoleDisplayState(lParam uintptr) (uint32, bool) {
 	return state, true
 }
 
+func getDPIForPoint(pt point) uint32 {
+	packed := uintptr(uint32(pt.X)) | (uintptr(uint32(pt.Y)) << 32)
+	if procMonitorFromPoint.Find() == nil && procGetDpiForMonitor.Find() == nil {
+		hMon, _, _ := procMonitorFromPoint.Call(packed, monitorDefaultToNearest)
+		if hMon != 0 {
+			var dpiX, dpiY uint32
+			hr, _, _ := procGetDpiForMonitor.Call(hMon, mdtEffectiveDPI, uintptr(unsafe.Pointer(&dpiX)), uintptr(unsafe.Pointer(&dpiY)))
+			if hr == 0 && dpiX > 0 {
+				return dpiX
+			}
+		}
+	}
+	return 0
+}
+
 func isTaskbarRegionClippingChild(taskbarHWND uintptr, localChild rect) bool {
 	if taskbarHWND == 0 || localChild.Empty() || procGetWindowRgnBox.Find() != nil {
 		return false
@@ -885,14 +909,35 @@ func isTaskbarRegionClippingChild(taskbarHWND uintptr, localChild rect) bool {
 	if boxType == nullRegion {
 		return true
 	}
-	if procCreateRectRgn.Find() == nil && procGetWindowRgn.Find() == nil && procRectInRegion.Find() == nil {
+	if procCreateRectRgn.Find() == nil && procGetWindowRgn.Find() == nil {
 		hRgn, _, _ := procCreateRectRgn.Call(0, 0, 0, 0)
 		if hRgn != 0 {
 			defer procDeleteObject.Call(hRgn)
 			rType, _, _ := procGetWindowRgn.Call(taskbarHWND, hRgn)
 			if rType != rgnError {
-				inRgn, _, _ := procRectInRegion.Call(hRgn, uintptr(unsafe.Pointer(&localChild)))
-				return inRgn == 0
+				if procCombineRgn.Find() == nil {
+					childRgn, _, _ := procCreateRectRgn.Call(uintptr(localChild.Left), uintptr(localChild.Top), uintptr(localChild.Right), uintptr(localChild.Bottom))
+					diffRgn, _, _ := procCreateRectRgn.Call(0, 0, 0, 0)
+					if childRgn != 0 && diffRgn != 0 {
+						defer procDeleteObject.Call(childRgn)
+						defer procDeleteObject.Call(diffRgn)
+						res, _, _ := procCombineRgn.Call(diffRgn, childRgn, hRgn, rgnDiff)
+						if res != rgnError {
+							return res != nullRegion
+						}
+					} else {
+						if childRgn != 0 {
+							_, _, _ = procDeleteObject.Call(childRgn)
+						}
+						if diffRgn != 0 {
+							_, _, _ = procDeleteObject.Call(diffRgn)
+						}
+					}
+				}
+				if procRectInRegion.Find() == nil {
+					inRgn, _, _ := procRectInRegion.Call(hRgn, uintptr(unsafe.Pointer(&localChild)))
+					return inRgn == 0
+				}
 			}
 		}
 	}
@@ -951,6 +996,26 @@ func screenToClientPoint(parent uintptr, x, y int32) (int32, int32, bool) {
 	pt := point{X: x, Y: y}
 	ok, _, _ := procScreenToClient.Call(parent, uintptr(unsafe.Pointer(&pt)))
 	return pt.X, pt.Y, ok != 0
+}
+
+// mapScreenRectToClientOrigin uses MapWindowPoints on the full rect so mirrored
+// RTL (WS_EX_LAYOUTRTL) parents return the logical origin instead of shifting by w.
+func mapScreenRectToClientOrigin(parent uintptr, x, y, w, h int32) (int32, int32, bool) {
+	if parent == 0 {
+		return x, y, false
+	}
+	if procMapWindowPoints.Find() == nil {
+		rc := rect{Left: x, Top: y, Right: x + w, Bottom: y + h}
+		procSetLastError := modKernel32.NewProc("SetLastError")
+		if procSetLastError.Find() == nil {
+			_, _, _ = procSetLastError.Call(0)
+		}
+		mapped, _, err := procMapWindowPoints.Call(0, parent, uintptr(unsafe.Pointer(&rc)), 2)
+		if mapped != 0 || err == windows.ERROR_SUCCESS {
+			return rc.Left, rc.Top, true
+		}
+	}
+	return screenToClientPoint(parent, x, y)
 }
 
 func getWindowProcessID(hwnd uintptr) uint32 {

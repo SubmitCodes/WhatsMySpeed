@@ -156,6 +156,7 @@ type Monitor struct {
 	mu           sync.Mutex
 	initialized  bool
 	targetGUID   string
+	gen          uint64
 	lastTime     time.Time
 	lastSample   SpeedSample
 	lastByLUID   map[uint64]interfaceCounters
@@ -192,6 +193,7 @@ func (m *Monitor) SetTargetAdapter(guid string) {
 		return
 	}
 	m.targetGUID = norm
+	m.gen++
 	m.initialized = false
 	m.lastSample = SpeedSample{}
 	clear(m.lastByLUID)
@@ -208,6 +210,7 @@ func (m *Monitor) TargetAdapter() string {
 func (m *Monitor) Reset() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.gen++
 	m.initialized = false
 	m.lastSample = SpeedSample{}
 	clear(m.lastByLUID)
@@ -217,6 +220,7 @@ func (m *Monitor) Reset() {
 func (m *Monitor) Sample() (SpeedSample, error) {
 	m.mu.Lock()
 	target := m.targetGUID
+	gen := m.gen
 	readTarget := m.readTargetFn
 	readAuto := m.readFn
 	m.mu.Unlock()
@@ -235,7 +239,7 @@ func (m *Monitor) Sample() (SpeedSample, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	if m.targetGUID != target {
+	if m.targetGUID != target || m.gen != gen {
 		return SpeedSample{Timestamp: now}, nil
 	}
 
@@ -263,8 +267,10 @@ func (m *Monitor) Sample() (SpeedSample, error) {
 	}
 
 	elapsed := now.Sub(m.lastTime).Seconds()
+	// Also compare wall-clock time because Go's monotonic clock on Windows pauses during sleep/hibernate.
+	wallElapsed := now.Round(0).Sub(m.lastTime.Round(0)).Seconds()
 	// Guard against system sleep/suspend spikes or clock jumps.
-	if elapsed <= 0 || elapsed > 10.0 {
+	if elapsed <= 0 || elapsed > 10.0 || wallElapsed > 10.0 {
 		m.lastByLUID = current
 		m.lastTime = now
 		m.lastSample = SpeedSample{
@@ -719,7 +725,7 @@ func readWindowsCountersForTarget(targetGUID string) ([]interfaceCounters, error
 			continue
 		}
 		if !isInterfaceConnected(row) {
-			return nil, nil
+			continue
 		}
 		return []interfaceCounters{{
 			luid:      row.InterfaceLuid,

@@ -1197,9 +1197,23 @@ func (w *SettingsWindow) drawCustomizeScrollableContent(
 					bounds:   rect{Left: swX, Top: ry, Right: ctrlX + ctrlW, Bottom: ry + rowH},
 					isSwitch: true,
 					selected: trayOn,
+					disabled: trayDisabled,
 				}, &subClip)
 			}
-			w.drawToggleSwitch(gfx, pal, dpi, swX, swY, trayOn, !trayDisabled && w.hoveredAct == actTrayIconToggle, w.traySwitchAnim.animating, w.traySwitchAnim.pos, bCyan, bPillHover, bSwitchOff, bKnob)
+			if trayDisabled {
+				_, swH2, swPad := toggleSwitchGeometry(dpi)
+				knobD := swH2 - 2*swPad
+				if bTrack, err := gpCreateSolidBrush(scaleARGBAlpha(pal.brandCyan, 0.35*advP)); err == nil {
+					gpFillRoundedRect(gfx, bTrack, swX, swY, swW, swH, swH/2)
+					_, _, _ = procGdipDeleteBrush.Call(bTrack)
+				}
+				if bMutedKnob, err := gpCreateSolidBrush(scaleARGBAlpha(pal.knobARGB, 0.65*advP)); err == nil {
+					gpFillRoundedRect(gfx, bMutedKnob, swX+swW-swPad-knobD, swY+swPad, knobD, knobD, knobD/2)
+					_, _, _ = procGdipDeleteBrush.Call(bMutedKnob)
+				}
+			} else {
+				w.drawToggleSwitch(gfx, pal, dpi, swX, swY, trayOn, w.hoveredAct == actTrayIconToggle, w.traySwitchAnim.animating, w.traySwitchAnim.pos, bCyan, bPillHover, bSwitchOff, bKnob)
+			}
 			trayStateTxt := "On (Shown in system tray)"
 			trayTxtCol := pal.textPrimary
 			if trayDisabled {
@@ -1765,6 +1779,8 @@ func (w *SettingsWindow) drawLabelPickerPopover(
 			Right:  popX + popW - pad,
 			Bottom: listBottom - s(2),
 		}
+		w.labelScrollTrack = trackRect
+		w.controls = append(w.controls, uiControl{action: actLabelScrollbar, bounds: trackRect})
 		if bTrack, err := gpCreateSolidBrush(pal.badgeBG); err == nil {
 			gpFillRoundedRect(gfx, bTrack, trackRect.Left, trackRect.Top, trackRect.Width(), trackRect.Height(), trackRect.Width()/2)
 			_, _, _ = procGdipDeleteBrush.Call(bTrack)
@@ -1775,10 +1791,16 @@ func (w *SettingsWindow) drawLabelPickerPopover(
 		}
 		thumbTravel := trackRect.Height() - thumbH
 		thumbY := trackRect.Top + int32(math.Round(float64(thumbTravel)*scrollPos/float64(maxScroll)))
-		if bThumb, err := gpCreateSolidBrush(pal.textMuted); err == nil {
+		thumbCol := pal.textMuted
+		if w.labelScrollDragging || w.hoveredAct == actLabelScrollbar {
+			thumbCol = pal.brandCyan
+		}
+		if bThumb, err := gpCreateSolidBrush(thumbCol); err == nil {
 			gpFillRoundedRect(gfx, bThumb, trackRect.Left, thumbY, trackRect.Width(), thumbH, trackRect.Width()/2)
 			_, _, _ = procGdipDeleteBrush.Call(bThumb)
 		}
+	} else {
+		w.labelScrollTrack = rect{}
 	}
 }
 

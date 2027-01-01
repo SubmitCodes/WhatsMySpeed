@@ -10,10 +10,42 @@ import (
 )
 
 const (
-	runRegistryPath = `Software\Microsoft\Windows\CurrentVersion\Run`
+	runRegistryPath             = `Software\Microsoft\Windows\CurrentVersion\Run`
+	startupApprovedRunRegPath   = `Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run`
 	// AutoStartArg marks launches initiated from the Windows Run registry entry so they start quietly in the taskbar/tray.
 	AutoStartArg = "--tray"
 )
+
+// isStartupApprovedEnabled treats missing key/value as enabled and odd first byte (e.g., 0x03) as disabled.
+func isStartupApprovedEnabled(appName string) bool {
+	key, err := registry.OpenKey(registry.CURRENT_USER, startupApprovedRunRegPath, registry.QUERY_VALUE)
+	if err != nil {
+		return true
+	}
+	defer key.Close()
+
+	val, _, err := key.GetBinaryValue(appName)
+	if err != nil || len(val) == 0 {
+		return true
+	}
+	return val[0]%2 == 0
+}
+
+func clearStartupApprovedDisabled(appName string) error {
+	key, err := registry.OpenKey(registry.CURRENT_USER, startupApprovedRunRegPath, registry.SET_VALUE)
+	if err != nil {
+		if errors.Is(err, registry.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("open StartupApproved Run registry key: %w", err)
+	}
+	defer key.Close()
+
+	if err := key.DeleteValue(appName); err != nil && !errors.Is(err, registry.ErrNotExist) {
+		return fmt.Errorf("clear StartupApproved Run value: %w", err)
+	}
+	return nil
+}
 
 // FormatAutoStartCommand returns the quoted command line written to the Windows Run key.
 func FormatAutoStartCommand(exePath string) string {
@@ -42,7 +74,10 @@ func IsAutoStartEnabled() (bool, error) {
 		}
 		return false, fmt.Errorf("query Run registry value: %w", err)
 	}
-	return val != "", nil
+	if val == "" {
+		return false, nil
+	}
+	return isStartupApprovedEnabled(AppName), nil
 }
 
 // SetAutoStart updates startup registration via MSIX StartupTask when packaged
@@ -85,5 +120,5 @@ func SetAutoStart(enabled bool) error {
 	if err := key.SetStringValue(AppName, FormatAutoStartCommand(exePath)); err != nil {
 		return fmt.Errorf("write Run registry value: %w", err)
 	}
-	return nil
+	return clearStartupApprovedDisabled(AppName)
 }

@@ -13,10 +13,10 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
           cache: true
@@ -30,7 +30,7 @@ jobs:
 
       - name: Upload unsigned artifact
         id: upload-unsigned-artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: unsigned-whatsmyspeed
           path: WhatsMySpeed.exe
@@ -38,7 +38,7 @@ jobs:
 
       - name: Submit signing request (test-signing)
         id: sign-artifact
-        uses: signpath/github-action-submit-signing-request@v3
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3
         with:
           api-token: '${{ secrets.SIGNPATH_API_TOKEN }}'
           organization-id: 'a874ebf3-963c-4e49-90c0-0646454e4125'
@@ -51,10 +51,13 @@ jobs:
 
       - name: Verify signed executable
         shell: pwsh
+        env:
+          SIGNING_REQUEST_ID: ${{ steps.sign-artifact.outputs.signing-request-id }}
+          SIGNING_REQUEST_URL: ${{ steps.sign-artifact.outputs.signing-request-web-url }}
         run: |
           $ErrorActionPreference = 'Stop'
-          Write-Host "Signing request ID: ${{ steps.sign-artifact.outputs.signing-request-id }}"
-          Write-Host "Signing request URL: ${{ steps.sign-artifact.outputs.signing-request-web-url }}"
+          Write-Host "Signing request ID: $env:SIGNING_REQUEST_ID"
+          Write-Host "Signing request URL: $env:SIGNING_REQUEST_URL"
           Get-ChildItem -Path 'dist/signed' -Recurse | Format-Table FullName, Length
           $exe = Join-Path $PWD 'dist/signed/WhatsMySpeed.exe'
           if (-not (Test-Path $exe)) {

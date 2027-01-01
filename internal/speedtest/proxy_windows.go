@@ -19,6 +19,7 @@ var (
 	modWinHTTP                                = windows.NewLazySystemDLL("winhttp.dll")
 	procWinHttpGetIEProxyConfigForCurrentUser = modWinHTTP.NewProc("WinHttpGetIEProxyConfigForCurrentUser")
 	procWinHttpOpen                           = modWinHTTP.NewProc("WinHttpOpen")
+	procWinHttpSetTimeouts                    = modWinHTTP.NewProc("WinHttpSetTimeouts")
 	procWinHttpGetProxyForUrl                 = modWinHTTP.NewProc("WinHttpGetProxyForUrl")
 	procWinHttpCloseHandle                    = modWinHTTP.NewProc("WinHttpCloseHandle")
 
@@ -28,7 +29,6 @@ var (
 
 type winhttpCurrentUserIEProxyConfig struct {
 	AutoDetect    int32
-	_             uint32
 	AutoConfigUrl *uint16
 	Proxy         *uint16
 	ProxyBypass   *uint16
@@ -45,7 +45,6 @@ type winhttpAutoProxyOptions struct {
 
 type winhttpProxyInfo struct {
 	AccessType  uint32
-	_           uint32
 	Proxy       *uint16
 	ProxyBypass *uint16
 }
@@ -112,6 +111,11 @@ func resolvePACProxy(targetURL, pacURL string) (proxyStr, bypassStr string, ok b
 	}
 	defer procWinHttpCloseHandle.Call(hSession)
 
+	if procWinHttpSetTimeouts.Find() == nil {
+		// Bound PAC resolution so unreachable corporate PAC URLs cannot stall requests for 60s.
+		_, _, _ = procWinHttpSetTimeouts.Call(hSession, 3000, 3000, 3000, 3000)
+	}
+
 	targetPtr, err := windows.UTF16PtrFromString(targetURL)
 	if err != nil {
 		return "", "", false
@@ -124,7 +128,7 @@ func resolvePACProxy(targetURL, pacURL string) (proxyStr, bypassStr string, ok b
 	autoOpts := winhttpAutoProxyOptions{
 		Flags:                 winhttpAutoProxyConfigURL,
 		AutoConfigUrl:         pacPtr,
-		AutoLogonIfChallenged: 1,
+		AutoLogonIfChallenged: 0,
 	}
 	var info winhttpProxyInfo
 	ret, _, _ := procWinHttpGetProxyForUrl.Call(

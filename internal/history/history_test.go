@@ -295,3 +295,52 @@ func TestRecordSampleWithDurationTracksSampleSeconds(t *testing.T) {
 		t.Fatalf("unexpected byte totals: %+v", snap.Hours[0])
 	}
 }
+
+func TestNewStoreHandlesBOMBackupAndWindowTotals(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "history.json")
+
+	// Corrupt JSON must be backed up to .bak before recovery writes can touch history.json.
+	if err := os.WriteFile(path, []byte("{bad-json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewStore(path); err == nil {
+		t.Fatal("expected parse error for corrupt JSON")
+	}
+	bakData, err := os.ReadFile(path + ".bak")
+	if err != nil || string(bakData) != "{bad-json" {
+		t.Fatalf("expected .bak preserving corrupt history, got %q err=%v", string(bakData), err)
+	}
+
+	// UTF-8 BOM-prefixed JSON should load cleanly.
+	now := time.Date(2026, 12, 24, 15, 0, 0, 0, time.Local)
+	s, err := NewStore(filepath.Join(dir, "bom.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.RecordSample(network.SpeedSample{Timestamp: now.Add(-100 * 24 * time.Hour), DownloadBytes: 1000})
+	s.RecordSample(network.SpeedSample{Timestamp: now.Add(-80 * time.Hour), DownloadBytes: 2000})
+	s.RecordSample(network.SpeedSample{Timestamp: now.Add(-2 * time.Hour), DownloadBytes: 3000})
+	if err := s.Flush(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "bom.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bomPath := filepath.Join(dir, "bom_prefixed.json")
+	if err := os.WriteFile(bomPath, append([]byte{0xEF, 0xBB, 0xBF}, raw...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := NewStore(bomPath)
+	if err != nil {
+		t.Fatalf("expected BOM-prefixed history.json to load, got %v", err)
+	}
+	snap := loaded.Snapshot(now)
+	if snap.Total72hDown != 3000 {
+		t.Fatalf("Total72hDown = %d, want 3000 (excluding >72h buckets)", snap.Total72hDown)
+	}
+	if snap.Total90dDown != 5000 {
+		t.Fatalf("Total90dDown = %d, want 5000 (excluding >90d buckets)", snap.Total90dDown)
+	}
+}

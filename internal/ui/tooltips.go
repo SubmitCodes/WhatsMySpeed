@@ -377,7 +377,7 @@ func (w *SettingsWindow) drawDashboardTooltip(
 	anchor := rect{}
 	alpha := 0.0
 
-	activeReady := w.hoveredAct != actNone && (themeTooltipText(w.hoveredAct) != "" || w.tooltipReady)
+	activeReady := w.hoveredAct != actNone && w.tooltipReady
 	if activeReady {
 		w.stMu.Lock()
 		running := w.stRunning

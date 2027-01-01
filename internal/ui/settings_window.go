@@ -7,6 +7,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -103,6 +104,7 @@ const (
 	actAdapterOption
 	actAdapterDropdownDismiss
 	actAdapterScrollbar
+	actLabelScrollbar
 	actSampleRate1
 	actSampleRate2
 	actSampleRate3
@@ -178,6 +180,7 @@ type uiControl struct {
 	dataStr  string
 	dataInt  int
 	selected bool
+	disabled bool
 	isSwitch bool
 	isButton bool
 	iconBmp  uintptr
@@ -259,6 +262,7 @@ func getDashboardPalette(isLight bool) dashboardPalette {
 type SettingsWindow struct {
 	app            *App
 	hwnd           uintptr
+	hwndAtomic     atomic.Uintptr
 	classReg       bool
 	hIconSmall     uintptr
 	hIconBig       uintptr
@@ -298,6 +302,8 @@ type SettingsWindow struct {
 	labelOpenAbove        bool
 	hoveredLabelIdx       int
 	labelTriggerBounds    rect
+	labelScrollTrack      rect
+	labelScrollDragging   bool
 	adapterPickerOpen     bool
 	adapterChoices        []network.AdapterInfo
 	adapterTriggerBounds  rect
@@ -458,6 +464,7 @@ type SettingsWindow struct {
 	stGaugeScaleMax float64
 
 	updMu         sync.Mutex
+	updCancel     context.CancelFunc
 	updState      updateCheckState
 	updLatestTag  string
 	updReleaseURL string
@@ -492,6 +499,7 @@ type SettingsWindow struct {
 	prevHoverDataStr string
 	prevHoverFade    tweenState
 	pressedAct       controlAction
+	colorPickerOpen bool
 	pressedDataStr   string
 	pressFade        tweenState
 }
@@ -583,6 +591,12 @@ func (w *SettingsWindow) showWithTab(startSpeedTest bool, tab settingsTab) {
 	if w.hwnd == 0 {
 		if err := w.create(); err != nil {
 			return
+		}
+	}
+	if tab == tabCustomize && w.customizeAdvancedOpen && len(w.adapterChoices) == 0 {
+		if list, err := network.ListAdapters(); err == nil {
+			w.adapterChoices = list
+			w.syncSavedAdapterName(list)
 		}
 	}
 
@@ -932,11 +946,20 @@ func (w *SettingsWindow) Destroy() {
 	w.stopPreviewAnim()
 	w.stopAnimTimer()
 	w.CancelSpeedTest()
+	w.updMu.Lock()
+	updCancel := w.updCancel
+	w.updCancel = nil
+	w.updMu.Unlock()
+	if updCancel != nil {
+		updCancel()
+	}
 	w.releaseSupportBMCBitmap()
 	w.releaseDrawResources()
 	if w.hwnd != 0 {
-		_, _, _ = procDestroyWindow.Call(w.hwnd)
+		h := w.hwnd
+		w.hwndAtomic.Store(0)
 		w.hwnd = 0
+		_, _, _ = procDestroyWindow.Call(h)
 	}
 	if w.hIconSmall != 0 {
 		_, _, _ = procDestroyIcon.Call(w.hIconSmall)
@@ -998,6 +1021,7 @@ func (w *SettingsWindow) create() error {
 		return fmt.Errorf("CreateWindowExW(settings) failed: %w", callErr)
 	}
 	w.hwnd = hwnd
+	w.hwndAtomic.Store(hwnd)
 
 	w.hIconSmall, _ = CreatePNGHICON(assets.AppLogoPNG, scaleDPIInt(16, dpi), scaleDPIInt(16, dpi))
 	w.hIconBig, _ = CreatePNGHICON(assets.AppLogoPNG, scaleDPIInt(32, dpi), scaleDPIInt(32, dpi))
@@ -1253,6 +1277,10 @@ func (w *SettingsWindow) handleMessage(message uint32, wParam, lParam uintptr) u
 			w.scrollAdapterPickerToY(y)
 			return 0
 		}
+		if w.labelScrollDragging {
+			w.scrollLabelPickerToY(y)
+			return 0
+		}
 		if w.valueAnimScrollDragging {
 			w.scrollValueAnimPickerToY(y)
 			return 0
@@ -1321,7 +1349,7 @@ func (w *SettingsWindow) handleMessage(message uint32, wParam, lParam uintptr) u
 		return 0
 
 	case wmSetCursor:
-		if loWord(lParam) == 1 && ((w.hoveredAct != actNone && w.hoveredAct != actConfirmDismiss && w.hoveredAct != actSupportDismiss) || w.activeSlider != actNone || w.fontScrollDragging || w.adapterScrollDragging || w.valueAnimScrollDragging || w.pageScrollDragging) {
+		if loWord(lParam) == 1 && (w.isHoveredActionInteractive() || w.activeSlider != actNone || w.fontScrollDragging || w.labelScrollDragging || w.adapterScrollDragging || w.valueAnimScrollDragging || w.pageScrollDragging) {
 			hHand, _, _ := procLoadCursorW.Call(0, idcHand)
 			if hHand != 0 {
 				_, _, _ = procSetCursor.Call(hHand)
@@ -1334,6 +1362,9 @@ func (w *SettingsWindow) handleMessage(message uint32, wParam, lParam uintptr) u
 		x := int32(int16(lParam & 0xFFFF))
 		y := int32(int16((lParam >> 16) & 0xFFFF))
 		if ctrl := w.hitTestControl(x, y); ctrl != nil {
+			if ctrl.disabled {
+				return 0
+			}
 			if ctrl.action == actSliderFontSize || ctrl.action == actSliderOpacity || ctrl.action == actSliderItemSpacing || ctrl.action == actSliderLabelGap {
 				w.activeSlider = ctrl.action
 				w.activeSliderBounds = ctrl.bounds
@@ -1346,6 +1377,13 @@ func (w *SettingsWindow) handleMessage(message uint32, wParam, lParam uintptr) u
 				w.fontScrollTrack = ctrl.bounds
 				_, _, _ = procSetCapture.Call(w.hwnd)
 				w.scrollFontPickerToY(y)
+				return 0
+			}
+			if ctrl.action == actLabelScrollbar {
+				w.labelScrollDragging = true
+				w.labelScrollTrack = ctrl.bounds
+				_, _, _ = procSetCapture.Call(w.hwnd)
+				w.scrollLabelPickerToY(y)
 				return 0
 			}
 			if ctrl.action == actAdapterScrollbar {
@@ -1376,6 +1414,7 @@ func (w *SettingsWindow) handleMessage(message uint32, wParam, lParam uintptr) u
 
 	case wmLButtonUp:
 		prevPressedAct := w.pressedAct
+		prevPressedData := w.pressedDataStr
 		w.setPressedTarget(actNone, "")
 		x := int32(int16(lParam & 0xFFFF))
 		y := int32(int16((lParam >> 16) & 0xFFFF))
@@ -1389,6 +1428,11 @@ func (w *SettingsWindow) handleMessage(message uint32, wParam, lParam uintptr) u
 		}
 		if w.fontScrollDragging {
 			w.fontScrollDragging = false
+			_, _, _ = procReleaseCapture.Call()
+			return 0
+		}
+		if w.labelScrollDragging {
+			w.labelScrollDragging = false
 			_, _, _ = procReleaseCapture.Call()
 			return 0
 		}
@@ -1408,7 +1452,7 @@ func (w *SettingsWindow) handleMessage(message uint32, wParam, lParam uintptr) u
 			return 0
 		}
 		if ctrl := w.hitTestControl(x, y); ctrl != nil {
-			if ctrl.action == actSupportDismiss && prevPressedAct != actSupportDismiss {
+			if ctrl.disabled || ctrl.action != prevPressedAct || ctrl.dataStr != prevPressedData {
 				return 0
 			}
 			w.handleControlAction(ctrl)
@@ -1423,6 +1467,7 @@ func (w *SettingsWindow) handleMessage(message uint32, wParam, lParam uintptr) u
 			}
 		}
 		w.fontScrollDragging = false
+		w.labelScrollDragging = false
 		w.adapterScrollDragging = false
 		w.valueAnimScrollDragging = false
 		w.pageScrollDragging = false
@@ -1612,6 +1657,9 @@ func (w *SettingsWindow) handleMessage(message uint32, wParam, lParam uintptr) u
 		return 0
 
 	case wmClose:
+		if (w.activeSlider != actNone || (w.app != nil && w.app.dirtyConfig)) && w.app != nil {
+			w.app.ApplyConfig(w.app.cfg)
+		}
 		w.stopSupportPromptTimer()
 		if w.supportPromptOpen {
 			w.dismissSupportPrompt(false)
@@ -1631,6 +1679,7 @@ func (w *SettingsWindow) handleMessage(message uint32, wParam, lParam uintptr) u
 		w.fontScrollDragging = false
 		w.fontSideLocked = false
 		w.labelPickerOpen = false
+		w.labelScrollDragging = false
 		w.labelSideLocked = false
 		w.adapterPickerOpen = false
 		w.adapterScrollDragging = false
@@ -1779,9 +1828,26 @@ func (w *SettingsWindow) closeFontPicker(clearSearch bool) {
 	}
 }
 
+func (w *SettingsWindow) isHoveredActionInteractive() bool {
+	switch w.hoveredAct {
+	case actNone, actConfirmDismiss, actSupportDismiss,
+		actLabelDropdownDismiss, actAdapterDropdownDismiss,
+		actValueAnimDropdownDismiss, actFontDropdownDismiss, actFontSearchFocus:
+		return false
+	}
+	for i := len(w.controls) - 1; i >= 0; i-- {
+		c := w.controls[i]
+		if c.action == w.hoveredAct && c.dataStr == w.hoveredDataStr {
+			return !c.disabled
+		}
+	}
+	return true
+}
+
 func (w *SettingsWindow) closeLabelPicker() {
 	w.labelPickerOpen = false
 	w.labelSideLocked = false
+	w.labelScrollDragging = false
 	w.hoveredLabelIdx = -1
 	w.labelScrollAnim.snap(float64(w.labelPickerScroll))
 }
@@ -1905,6 +1971,29 @@ func (w *SettingsWindow) scrollLabelPickerByDelta(delta float64) {
 		w.startAnimTimer()
 	}
 	w.invalidate()
+}
+
+func (w *SettingsWindow) scrollLabelPickerToY(y int32) {
+	if w.labelScrollTrack.Empty() {
+		return
+	}
+	maxScroll := fontPickerMaxScroll(w.labelPickerTotal, w.labelPickerVisible)
+	if maxScroll <= 0 {
+		return
+	}
+	t := float64(y-w.labelScrollTrack.Top) / float64(w.labelScrollTrack.Height())
+	if t < 0 {
+		t = 0
+	} else if t > 1 {
+		t = 1
+	}
+	target := t * float64(maxScroll)
+	w.labelScrollAnim.snap(target)
+	next := clampFontPickerScroll(int(math.Round(target)), w.labelPickerTotal, w.labelPickerVisible)
+	if next != w.labelPickerScroll || math.Abs(w.labelScrollAnim.pos-target) > 0.001 {
+		w.labelPickerScroll = next
+		w.invalidate()
+	}
 }
 
 func (w *SettingsWindow) scrollAdapterPickerToY(y int32) {
@@ -2385,16 +2474,24 @@ func (w *SettingsWindow) handleAction(act controlAction) {
 		cfg.ColorTarget = config.ColorTargetValue
 	case actDownloadColorPicker:
 		initARGB := resolveInitialColorARGB(cfg.DownloadColor, false, w.previewSurfaceIsLight(w.isWindowLightTheme()))
-		if hex, ok := pickCustomColorDialog(w.hwnd, initARGB); ok {
-			cfg.DownloadColor = config.NormalizeColorValue(hex)
-			w.app.ApplyConfig(cfg)
+		w.colorPickerOpen = true
+		hex, ok := pickCustomColorDialog(w.hwnd, initARGB)
+		w.colorPickerOpen = false
+		if ok && w.app != nil && !w.app.userClosing && w.app.hostHWND != 0 {
+			next := w.app.cfg
+			next.DownloadColor = config.NormalizeColorValue(hex)
+			w.app.ApplyConfig(next)
 		}
 		return
 	case actUploadColorPicker:
 		initARGB := resolveInitialColorARGB(cfg.UploadColor, true, w.previewSurfaceIsLight(w.isWindowLightTheme()))
-		if hex, ok := pickCustomColorDialog(w.hwnd, initARGB); ok {
-			cfg.UploadColor = config.NormalizeColorValue(hex)
-			w.app.ApplyConfig(cfg)
+		w.colorPickerOpen = true
+		hex, ok := pickCustomColorDialog(w.hwnd, initARGB)
+		w.colorPickerOpen = false
+		if ok && w.app != nil && !w.app.userClosing && w.app.hostHWND != 0 {
+			next := w.app.cfg
+			next.UploadColor = config.NormalizeColorValue(hex)
+			w.app.ApplyConfig(next)
 		}
 		return
 	case actResetCustom:
@@ -2415,16 +2512,19 @@ func (w *SettingsWindow) handleAction(act controlAction) {
 	case actHistModeHourly:
 		w.historyMode = histModeHourly
 		w.historyExpanded = false
+		w.pageScroll[w.activeTab] = 0
 		w.invalidate()
 		return
 	case actHistModeDaily:
 		w.historyMode = histModeDaily
 		w.historyExpanded = false
+		w.pageScroll[w.activeTab] = 0
 		w.invalidate()
 		return
 	case actHistModeTests:
 		w.historyMode = histModeTests
 		w.historyExpanded = false
+		w.pageScroll[w.activeTab] = 0
 		w.invalidate()
 		return
 	case actHistClear:
@@ -2856,8 +2956,8 @@ func (w *SettingsWindow) startSpeedTest() {
 				w.stRunning = false
 				w.stCancel = nil
 				w.stMu.Unlock()
-				if w.hwnd != 0 {
-					_, _, _ = procPostMessageW.Call(w.hwnd, wmSpeedTestUpdate, 0, 0)
+				if h := w.hwndAtomic.Load(); h != 0 {
+					_, _, _ = procPostMessageW.Call(h, wmSpeedTestUpdate, 0, 0)
 				}
 			}
 		}()
@@ -2865,8 +2965,8 @@ func (w *SettingsWindow) startSpeedTest() {
 			w.stMu.Lock()
 			w.stProgress = p
 			w.stMu.Unlock()
-			if w.hwnd != 0 {
-				_, _, _ = procPostMessageW.Call(w.hwnd, wmSpeedTestUpdate, 0, 0)
+			if h := w.hwndAtomic.Load(); h != 0 {
+				_, _, _ = procPostMessageW.Call(h, wmSpeedTestUpdate, 0, 0)
 			}
 		})
 
@@ -2875,12 +2975,12 @@ func (w *SettingsWindow) startSpeedTest() {
 		w.stCancel = nil
 		w.stProgress = res
 		w.stMu.Unlock()
-		if w.app != nil && w.app.cfg.HistoryEnabled && w.app.history != nil && res.Phase == speedtest.PhaseDone {
+		if w.app != nil && w.app.historyEnabledAtomic.Load() && w.app.history != nil && res.Phase == speedtest.PhaseDone {
 			w.app.history.RecordSpeedTest(time.Now(), res)
 			_ = w.app.history.Flush()
 		}
-		if w.hwnd != 0 {
-			_, _, _ = procPostMessageW.Call(w.hwnd, wmSpeedTestUpdate, 0, 0)
+		if h := w.hwndAtomic.Load(); h != 0 {
+			_, _, _ = procPostMessageW.Call(h, wmSpeedTestUpdate, 0, 0)
 		}
 		debug.FreeOSMemory()
 	}()
@@ -3726,6 +3826,11 @@ func (w *SettingsWindow) renderScene(gfx uintptr, width, height int32, dpi uint3
 	if scrollY < 0 {
 		scrollY = 0
 		w.pageScroll[w.activeTab] = 0
+	} else if maxKnown := w.pageMaxScroll[w.activeTab]; maxKnown >= 0 && scrollY > maxKnown {
+		// Pre-clamp against the last known max scroll to avoid rendering an out-of-bounds frame.
+		if w.pageMaxScroll[w.activeTab] > 0 {
+			scrollY = maxKnown
+		}
 	}
 	baseContentStartY := scrollViewTop - scrollY
 	tabOffsetY := int32(0)
@@ -4092,7 +4197,6 @@ func (w *SettingsWindow) renderScene(gfx uintptr, width, height int32, dpi uint3
 	w.pageMaxScroll[w.activeTab] = maxScroll
 	if w.pageScroll[w.activeTab] > maxScroll {
 		w.pageScroll[w.activeTab] = maxScroll
-		w.invalidate()
 	}
 	if maxScroll > 0 && viewH > s(24) {
 		sbTop := scrollClip.Top + s(4)

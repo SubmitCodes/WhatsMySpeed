@@ -346,14 +346,17 @@ func (t *TrayManager) ShowContextMenu(cfg config.Config, autoStart bool) uint32 
 func (t *TrayManager) ShowContextMenuWithAdapters(cfg config.Config, autoStart bool) (uint32, []network.AdapterInfo) {
 	var pt point
 	_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
-	dpi := t.dpi
+	dpi := getDPIForPoint(pt)
+	if dpi == 0 {
+		dpi = t.dpi
+	}
+	if dpi == 0 {
+		if tb := findPrimaryTaskbarWindow(); tb != 0 {
+			dpi = getWindowDPI(tb)
+		}
+	}
 	if dpi == 0 {
 		dpi = getSystemDPI()
-	}
-	if tb := findPrimaryTaskbarWindow(); tb != 0 {
-		if tbDPI := getWindowDPI(tb); tbDPI > 0 {
-			dpi = tbDPI
-		}
 	}
 	if t.menuFont == "" {
 		t.menuFont = ResolveTaskbarFontName()

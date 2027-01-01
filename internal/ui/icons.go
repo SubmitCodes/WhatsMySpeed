@@ -722,6 +722,9 @@ func RasterizeSVGToGradientBitmap(assetPath string, width, height int32, color1,
 }
 
 func rasterizeSVGWithBrush(assetPath string, width, height int32, makeBrush func() (uintptr, error)) (uintptr, []byte, error) {
+	if width <= 0 || height <= 0 {
+		return 0, nil, fmt.Errorf("invalid bitmap size %dx%d", width, height)
+	}
 	svg, err := parseEmbeddedSVG(assetPath)
 	if err != nil {
 		return 0, nil, err
@@ -745,6 +748,7 @@ func rasterizeSVGWithBrush(assetPath string, width, height int32, makeBrush func
 	st, _, _ = procGdipGetImageGraphicsContext.Call(gpBitmap, uintptr(unsafe.Pointer(&graphics)))
 	if st != 0 || graphics == 0 {
 		_, _, _ = procGdipDisposeImage.Call(gpBitmap)
+		runtime.KeepAlive(buf)
 		return 0, nil, fmt.Errorf("GdipGetImageGraphicsContext failed with status %d", st)
 	}
 	defer procGdipDeleteGraphics.Call(graphics)
@@ -755,6 +759,7 @@ func rasterizeSVGWithBrush(assetPath string, width, height int32, makeBrush func
 	brush, err := makeBrush()
 	if err != nil {
 		_, _, _ = procGdipDisposeImage.Call(gpBitmap)
+		runtime.KeepAlive(buf)
 		return 0, nil, err
 	}
 	defer procGdipDeleteBrush.Call(brush)
@@ -762,6 +767,7 @@ func rasterizeSVGWithBrush(assetPath string, width, height int32, makeBrush func
 	gpPath, err := svg.buildGpPath(0, 0, width, height)
 	if err != nil {
 		_, _, _ = procGdipDisposeImage.Call(gpBitmap)
+		runtime.KeepAlive(buf)
 		return 0, nil, err
 	}
 	defer procGdipDeletePath.Call(gpPath)
@@ -784,11 +790,10 @@ func CreateSizedHICON(assetPath string, width, height int32, argb uint32) (uintp
 	if err != nil {
 		return 0, err
 	}
-	defer procGdipDisposeImage.Call(gpBitmap)
-	_ = buf // Keep backing pixel buffer alive until GdipCreateHICONFromBitmap completes.
-
 	var hIcon uintptr
 	st, _, _ := procGdipCreateHICONFromBitmap.Call(gpBitmap, uintptr(unsafe.Pointer(&hIcon)))
+	_, _, _ = procGdipDisposeImage.Call(gpBitmap)
+	runtime.KeepAlive(buf)
 	if st != 0 || hIcon == 0 {
 		return 0, fmt.Errorf("GdipCreateHICONFromBitmap failed with status %d", st)
 	}

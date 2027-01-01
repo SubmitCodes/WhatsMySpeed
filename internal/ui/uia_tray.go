@@ -57,6 +57,7 @@ type cachedUIATray struct {
 type trayProbeCache struct {
 	mu       sync.Mutex
 	started  bool
+	gen      uint64
 	stopCh   chan struct{}
 	wakeCh   chan struct{}
 	notifyFn func()
@@ -303,9 +304,11 @@ func (p *trayProbeCache) Start(notifyFn func()) {
 		return
 	}
 	p.started = true
+	p.gen++
+	gen := p.gen
 	p.stopCh = make(chan struct{})
 	p.wakeCh = make(chan struct{}, 1)
-	go p.workerLoop(p.stopCh, p.wakeCh)
+	go p.workerLoop(p.stopCh, p.wakeCh, gen)
 }
 
 func (p *trayProbeCache) Stop() {
@@ -315,6 +318,8 @@ func (p *trayProbeCache) Stop() {
 		return
 	}
 	p.started = false
+	p.gen++
+	p.inFlight = false
 	close(p.stopCh)
 	p.stopCh = nil
 	p.wakeCh = nil
@@ -357,7 +362,7 @@ func (p *trayProbeCache) Snapshot(taskbarHWND uintptr, tb rect) (rect, bool) {
 	return p.result.trayRect, true
 }
 
-func (p *trayProbeCache) workerLoop(stopCh <-chan struct{}, wakeCh <-chan struct{}) {
+func (p *trayProbeCache) workerLoop(stopCh <-chan struct{}, wakeCh <-chan struct{}, gen uint64) {
 	defer func() {
 		if r := recover(); r != nil {
 			config.LogRecoveredPanic("uia_tray", r)
@@ -397,8 +402,17 @@ func (p *trayProbeCache) workerLoop(stopCh <-chan struct{}, wakeCh <-chan struct
 			return
 		case <-wakeCh:
 		}
+		select {
+		case <-stopCh:
+			return
+		default:
+		}
 
 		p.mu.Lock()
+		if !p.started || p.gen != gen {
+			p.mu.Unlock()
+			return
+		}
 		hwnd := p.pendingHWND
 		tb := p.pendingTB
 		dpi := p.pendingDPI
@@ -409,12 +423,16 @@ func (p *trayProbeCache) workerLoop(stopCh <-chan struct{}, wakeCh <-chan struct
 		trayRect, ok := probeSystemTrayViaUIA(uia, hwnd, tb, dpi)
 
 		p.mu.Lock()
+		if !p.started || p.gen != gen {
+			p.mu.Unlock()
+			return
+		}
 		p.inFlight = false
 		prev := p.result
-		changed := !prev.valid && ok ||
-			(prev.valid && !ok && prev.taskbarHWND == hwnd) ||
-			(prev.valid && ok && (prev.taskbarHWND != hwnd || prev.tbRect != tb || prev.trayRect != trayRect))
+		changed := false
 		if ok || prev.taskbarHWND != hwnd || prev.tbRect != tb {
+			changed = prev.valid != ok ||
+				(ok && (prev.taskbarHWND != hwnd || prev.tbRect != tb || prev.trayRect != trayRect))
 			p.result = cachedUIATray{
 				taskbarHWND: hwnd,
 				tbRect:      tb,

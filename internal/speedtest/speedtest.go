@@ -210,10 +210,20 @@ func Run(ctx context.Context, opts Options, onProgress func(Progress)) Progress 
 		state.StatusText = "Starting download..."
 		emit(state)
 		if err := waitPhaseGap(ctx, opts.PhaseGap); err != nil {
-			state.Phase = PhaseCancelled
 			state.CompletedPhase = ""
 			state.NextPhase = ""
-			state.StatusText = "Speed test cancelled"
+			if errors.Is(ctx.Err(), context.Canceled) {
+				state.Phase = PhaseCancelled
+				state.StatusText = "Speed test cancelled"
+			} else {
+				state.Phase = PhaseError
+				if ctx.Err() != nil {
+					state.Error = ctx.Err().Error()
+				} else {
+					state.Error = err.Error()
+				}
+				state.StatusText = "Speed test failed"
+			}
 			emit(state)
 			return state
 		}
@@ -257,10 +267,20 @@ func Run(ctx context.Context, opts Options, onProgress func(Progress)) Progress 
 		state.StatusText = "Preparing upload..."
 		emit(state)
 		if err := waitPhaseGap(ctx, opts.PhaseGap); err != nil {
-			state.Phase = PhaseCancelled
 			state.CompletedPhase = ""
 			state.NextPhase = ""
-			state.StatusText = "Speed test cancelled"
+			if errors.Is(ctx.Err(), context.Canceled) {
+				state.Phase = PhaseCancelled
+				state.StatusText = "Speed test cancelled"
+			} else {
+				state.Phase = PhaseError
+				if ctx.Err() != nil {
+					state.Error = ctx.Err().Error()
+				} else {
+					state.Error = err.Error()
+				}
+				state.StatusText = "Speed test failed"
+			}
 			emit(state)
 			return state
 		}
@@ -304,10 +324,20 @@ func Run(ctx context.Context, opts Options, onProgress func(Progress)) Progress 
 		state.StatusText = "Finalizing results..."
 		emit(state)
 		if err := waitPhaseGap(ctx, opts.PhaseGap); err != nil {
-			state.Phase = PhaseCancelled
 			state.CompletedPhase = ""
 			state.NextPhase = ""
-			state.StatusText = "Speed test cancelled"
+			if errors.Is(ctx.Err(), context.Canceled) {
+				state.Phase = PhaseCancelled
+				state.StatusText = "Speed test cancelled"
+			} else {
+				state.Phase = PhaseError
+				if ctx.Err() != nil {
+					state.Error = ctx.Err().Error()
+				} else {
+					state.Error = err.Error()
+				}
+				state.StatusText = "Speed test failed"
+			}
 			emit(state)
 			return state
 		}
@@ -450,23 +480,28 @@ func medianFloat64(vals []float64) float64 {
 	return (cp[mid-1] + cp[mid]) / 2.0
 }
 
+type errBox struct {
+	err error
+}
+
 type phaseByteCounter struct {
 	mu             sync.Mutex
 	total          int64
 	warmupDone     bool
 	warmupSnapshot int64
+	rollbackSeq    uint64
 	extTotal       *atomic.Int64 // optional bridge for unit tests using *atomic.Int64
 }
 
 func (c *phaseByteCounter) add(n int64) (preWarmup bool) {
 	c.mu.Lock()
-	c.total += n
-	preWarmup = !c.warmupDone
-	ext := c.extTotal
-	c.mu.Unlock()
-	if ext != nil {
-		ext.Add(n)
+	if c.extTotal != nil {
+		c.total = c.extTotal.Add(n)
+	} else {
+		c.total += n
 	}
+	preWarmup = !c.warmupDone
+	c.mu.Unlock()
 	return preWarmup
 }
 
@@ -476,9 +511,15 @@ func (c *phaseByteCounter) rollback(preWarmup, postWarmup int64) {
 		return
 	}
 	c.mu.Lock()
+	if c.extTotal != nil {
+		c.total = c.extTotal.Load()
+	}
 	c.total -= delta
 	if c.total < 0 {
 		c.total = 0
+	}
+	if c.extTotal != nil {
+		c.extTotal.Store(c.total)
 	}
 	if c.warmupDone && preWarmup > 0 {
 		c.warmupSnapshot -= preWarmup
@@ -489,6 +530,7 @@ func (c *phaseByteCounter) rollback(preWarmup, postWarmup int64) {
 	if c.warmupSnapshot > c.total {
 		c.warmupSnapshot = c.total
 	}
+	c.rollbackSeq++
 	c.mu.Unlock()
 }
 
@@ -507,6 +549,11 @@ func (c *phaseByteCounter) markWarmupDone() int64 {
 }
 
 func (c *phaseByteCounter) snapshot() (total, warmupBaseline int64, warmupDone bool) {
+	total, warmupBaseline, warmupDone, _ = c.snapshotWithRollbackSeq()
+	return total, warmupBaseline, warmupDone
+}
+
+func (c *phaseByteCounter) snapshotWithRollbackSeq() (total, warmupBaseline int64, warmupDone bool, rollbackSeq uint64) {
 	c.mu.Lock()
 	if c.extTotal != nil {
 		c.total = c.extTotal.Load()
@@ -514,8 +561,9 @@ func (c *phaseByteCounter) snapshot() (total, warmupBaseline int64, warmupDone b
 	total = c.total
 	warmupBaseline = c.warmupSnapshot
 	warmupDone = c.warmupDone
+	rollbackSeq = c.rollbackSeq
 	c.mu.Unlock()
-	return total, warmupBaseline, warmupDone
+	return total, warmupBaseline, warmupDone, rollbackSeq
 }
 
 func (c *phaseByteCounter) load() int64 {
@@ -545,7 +593,7 @@ func runMultiStreamPhase(
 	var totalSpawned atomic.Int32
 	var errorExits atomic.Int32
 	var abortedEarly atomic.Bool
-	var firstErr atomic.Value
+	var firstErr atomic.Pointer[errBox]
 	var wg sync.WaitGroup
 
 	spawnWorker := func(stagger time.Duration) {
@@ -564,7 +612,7 @@ func runMultiStreamPhase(
 			}()
 			if err := workerFn(phaseCtx, &counter, stagger); err != nil {
 				errorExits.Add(1)
-				firstErr.CompareAndSwap(nil, err)
+				firstErr.CompareAndSwap(nil, &errBox{err: err})
 			}
 		}()
 	}
@@ -595,16 +643,15 @@ func runMultiStreamPhase(
 		}
 	}
 
-	finalMbps, samples := trackThroughputWithScale(phaseCtx, dur, warmup, &counter, onUpdate, onScale)
-	wg.Wait()
+	finalMbps, samples := trackThroughputWithScale(phaseCtx, dur, warmup, &counter, onUpdate, onScale, wg.Wait)
 	moved := counter.load()
 
 	if ctx.Err() != nil {
 		return finalMbps, moved, samples, ctx.Err()
 	}
 	if moved == 0 || abortedEarly.Load() {
-		if v := firstErr.Load(); v != nil {
-			return 0, moved, nil, v.(error)
+		if box := firstErr.Load(); box != nil && box.err != nil {
+			return 0, moved, nil, box.err
 		}
 		return 0, moved, nil, errors.New(emptyErrMsg)
 	}
@@ -629,6 +676,7 @@ func measureDownload(ctx context.Context, opts Options, onUpdate func(frac, mbps
 			buf := make([]byte, 64*1024)
 			rateRetries := 0
 			transientRetries := 0
+			emptyResponses := 0
 			hadSuccess := false
 			for phaseCtx.Err() == nil {
 				req, err := http.NewRequestWithContext(phaseCtx, http.MethodGet, url, nil)
@@ -666,17 +714,46 @@ func measureDownload(ctx context.Context, opts Options, onUpdate func(frac, mbps
 					return fmt.Errorf("download HTTP %d", resp.StatusCode)
 				}
 				rateRetries = 0
+				var respBytes int64
+				var readErr error
 				for {
-					n, readErr := resp.Body.Read(buf)
+					n, rErr := resp.Body.Read(buf)
 					if n > 0 {
 						hadSuccess = true
+						respBytes += int64(n)
 						counter.add(int64(n))
 					}
-					if readErr != nil {
+					if rErr != nil {
+						readErr = rErr
 						break
 					}
 				}
 				_ = resp.Body.Close()
+				if readErr != nil && !errors.Is(readErr, io.EOF) {
+					if phaseCtx.Err() != nil {
+						return nil
+					}
+					if transientRetries < 2 {
+						transientRetries++
+						if waitErr := waitPhaseGap(phaseCtx, 50*time.Millisecond); waitErr != nil {
+							return nil
+						}
+						continue
+					}
+					return readErr
+				}
+				if respBytes == 0 {
+					emptyResponses++
+					if emptyResponses >= 3 {
+						return nil
+					}
+					if waitErr := waitPhaseGap(phaseCtx, 50*time.Millisecond); waitErr != nil {
+						return nil
+					}
+					continue
+				}
+				emptyResponses = 0
+				transientRetries = 0
 			}
 			return nil
 		},
@@ -787,7 +864,7 @@ func measureUpload(ctx context.Context, opts Options, onUpdate func(frac, mbps f
 				req.Header.Set("Content-Type", "application/octet-stream")
 				resp, err := opts.Client.Do(req)
 				if err != nil {
-					if phaseCtx.Err() != nil {
+					if phaseCtx.Err() != nil && errors.Is(err, phaseCtx.Err()) {
 						return nil
 					}
 					body.rollback()
@@ -826,26 +903,6 @@ func measureUpload(ctx context.Context, opts Options, onUpdate func(frac, mbps f
 	)
 }
 
-func trimmedSteadyMbps(slices []float64, fallbackAvg float64) float64 {
-	if len(slices) < 6 {
-		return fallbackAvg
-	}
-	cp := append([]float64(nil), slices...)
-	sort.Float64s(cp)
-	// Ookla Speedtest-style trimmed steady band: drop lowest 30% slow/stall intervals
-	// and highest 10% transient buffer bursts.
-	lo := (len(cp) * 30) / 100
-	hi := (len(cp) * 90) / 100
-	if hi <= lo {
-		return fallbackAvg
-	}
-	var sum float64
-	for i := lo; i < hi; i++ {
-		sum += cp[i]
-	}
-	return sum / float64(hi-lo)
-}
-
 func trackThroughput(
 	phaseCtx context.Context,
 	totalDur time.Duration,
@@ -859,7 +916,7 @@ func trackThroughput(
 			onUpdate(frac, mbps, samples)
 		}
 	}
-	return trackThroughputWithScale(phaseCtx, totalDur, warmup, &phaseByteCounter{extTotal: totalBytes}, wrapped, nil)
+	return trackThroughputWithScale(phaseCtx, totalDur, warmup, &phaseByteCounter{extTotal: totalBytes}, wrapped, nil, nil)
 }
 
 func trackThroughputWithScale(
@@ -869,17 +926,18 @@ func trackThroughputWithScale(
 	counter *phaseByteCounter,
 	onUpdate func(frac, mbps float64, movedBytes int64, samples []float64),
 	onScale func(elapsed time.Duration, mbps float64),
+	waitWorkers func(),
 ) (float64, []float64) {
 	start := time.Now()
 	prevTickTime := start
 	var prevTickBytes int64
+	var lastRollbackSeq uint64
 	ticker := time.NewTicker(150 * time.Millisecond)
 	defer ticker.Stop()
 
 	var warmupDone bool
 	var warmupTime time.Time
 	var emaMbps float64
-	var postWarmupSlices []float64
 	var waveform []float64
 
 	minPostWarmupDt := 0.50
@@ -890,14 +948,14 @@ func trackThroughputWithScale(
 		}
 	}
 
-	avgMbps := func(now time.Time) (mbps float64, curBytes int64, baseBytes int64) {
+	avgMbps := func(now time.Time) (mbps float64, curBytes int64, baseBytes int64, rbSeq uint64) {
 		elapsed := now.Sub(start)
 		if warmup > 0 && !warmupDone && elapsed >= warmup {
 			warmupDone = true
 			counter.markWarmupDone()
 			warmupTime = now
 		}
-		curBytes, baseBytes, _ = counter.snapshot()
+		curBytes, baseBytes, _, rbSeq = counter.snapshotWithRollbackSeq()
 		if warmupDone {
 			dt := now.Sub(warmupTime).Seconds()
 			if dt >= minPostWarmupDt {
@@ -905,34 +963,41 @@ func trackThroughputWithScale(
 				if delta < 0 {
 					delta = 0
 				}
-				return float64(delta) * 8.0 / 1_000_000.0 / dt, curBytes, baseBytes
+				return float64(delta) * 8.0 / 1_000_000.0 / dt, curBytes, baseBytes, rbSeq
 			}
 		}
 		dt := elapsed.Seconds()
 		if dt <= 0 {
-			return 0, curBytes, baseBytes
+			return 0, curBytes, baseBytes, rbSeq
 		}
-		return float64(curBytes) * 8.0 / 1_000_000.0 / dt, curBytes, baseBytes
+		return float64(curBytes) * 8.0 / 1_000_000.0 / dt, curBytes, baseBytes, rbSeq
 	}
 
 	for {
 		select {
 		case <-phaseCtx.Done():
-			now := time.Now()
-			finalVal, curBytes, baseBytes := avgMbps(now)
-			if finalVal <= 0 && curBytes > baseBytes && len(postWarmupSlices) >= 6 {
-				finalVal = trimmedSteadyMbps(postWarmupSlices, finalVal)
+			endTime := time.Now()
+			if waitWorkers != nil {
+				waitWorkers()
 			}
+			finalVal, curBytes, _, _ := avgMbps(endTime)
 			wfCopy := append([]float64(nil), waveform...)
 			if onUpdate != nil {
 				onUpdate(1.0, finalVal, curBytes, wfCopy)
 			}
 			return finalVal, wfCopy
 		case now := <-ticker.C:
-			curBytes := counter.load()
+			curBytes, _, _, rbSeq := counter.snapshotWithRollbackSeq()
+			rolledBack := rbSeq != lastRollbackSeq
+			if rolledBack {
+				lastRollbackSeq = rbSeq
+				emaMbps = 0
+				prevTickBytes = curBytes
+				prevTickTime = now
+			}
 			stepDt := now.Sub(prevTickTime).Seconds()
 			var instMbps float64
-			if stepDt > 0.01 {
+			if !rolledBack && stepDt > 0.01 {
 				dBytes := curBytes - prevTickBytes
 				if dBytes < 0 {
 					dBytes = 0
@@ -952,11 +1017,8 @@ func trackThroughputWithScale(
 				}
 			}
 
-			steadyAvg, latestBytes, _ := avgMbps(now)
+			steadyAvg, latestBytes, _, _ := avgMbps(now)
 			curBytes = latestBytes
-			if warmupDone && stepDt > 0.01 && instMbps > 0 {
-				postWarmupSlices = append(postWarmupSlices, instMbps)
-			}
 
 			displayMbps := steadyAvg
 			if emaMbps > 0 && now.Sub(start) < warmup {
@@ -965,7 +1027,7 @@ func trackThroughputWithScale(
 				displayMbps = 0.20*emaMbps + 0.80*steadyAvg
 			}
 
-			if onScale != nil {
+			if onScale != nil && !rolledBack {
 				scaleMbps := steadyAvg
 				if emaMbps > scaleMbps {
 					scaleMbps = emaMbps

@@ -128,29 +128,36 @@ func (w *SettingsWindow) startUpdateCheck() {
 		openExternalURL(w.hwnd, releasesURL)
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	w.updState = updChecking
+	w.updCancel = cancel
 	w.updLatestTag = ""
 	w.updReleaseURL = ""
 	w.updMu.Unlock()
 	w.invalidate()
 
 	go func() {
+		defer cancel()
 		defer func() {
 			if r := recover(); r != nil {
 				config.LogRecoveredPanic("update_check", r)
 				w.updMu.Lock()
 				w.updState = updError
+				w.updCancel = nil
 				w.updMu.Unlock()
-				if w.hwnd != 0 {
-					_, _, _ = procPostMessageW.Call(w.hwnd, wmUpdateCheckDone, 0, 0)
+				if h := w.hwndAtomic.Load(); h != 0 {
+					_, _, _ = procPostMessageW.Call(h, wmUpdateCheckDone, 0, 0)
 				}
 			}
 		}()
-		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-		defer cancel()
 
 		tag, relURL, err := fetchLatestRelease(ctx, latestReleaseAPI)
 		w.updMu.Lock()
+		w.updCancel = nil
+		if ctx.Err() != nil {
+			w.updMu.Unlock()
+			return
+		}
 		if err != nil {
 			w.updState = updError
 		} else if cmp, ok := compareSemver(config.AppVersion, tag); ok && cmp < 0 {
@@ -164,8 +171,8 @@ func (w *SettingsWindow) startUpdateCheck() {
 		}
 		w.updMu.Unlock()
 
-		if w.hwnd != 0 {
-			_, _, _ = procPostMessageW.Call(w.hwnd, wmUpdateCheckDone, 0, 0)
+		if h := w.hwndAtomic.Load(); h != 0 {
+			_, _, _ = procPostMessageW.Call(h, wmUpdateCheckDone, 0, 0)
 		}
 	}()
 }
