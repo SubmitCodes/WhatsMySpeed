@@ -77,16 +77,33 @@ jobs:
           }
           New-Item -ItemType Directory -Path $releaseDir -Force | Out-Null
 
-          $exeName = "WhatsMySpeed-$tag-win-x64.exe"
-          $zipName = "WhatsMySpeed-$tag-win-x64.zip"
+          $exeName = "WhatsMySpeed-$tag-win-x64-portable.exe"
+          $setupBaseName = "WhatsMySpeed-$tag-win-x64-setup"
+          $setupName = "$setupBaseName.exe"
+          $zipName = "WhatsMySpeed-$tag-win-x64-portable.zip"
           $exePath = Join-Path $releaseDir $exeName
+          $setupPath = Join-Path $releaseDir $setupName
           $zipPath = Join-Path $releaseDir $zipName
           $sumPath = Join-Path $releaseDir 'checksums.txt'
 
           Copy-Item -Path 'WhatsMySpeed.exe' -Destination $exePath -Force
           Compress-Archive -Path 'WhatsMySpeed.exe', 'LICENSE', 'README.md', 'PRIVACY.md' -DestinationPath $zipPath -Force
 
-          Get-FileHash -Path $exePath, $zipPath -Algorithm SHA256 |
+          $isccCandidates = @(
+            (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $isccCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          .\build-setup.ps1 -Version $tagVer -ExePath 'WhatsMySpeed.exe' -OutDir $releaseDir -OutName $setupBaseName
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Get-FileHash -Path $exePath, $setupPath, $zipPath -Algorithm SHA256 |
             ForEach-Object { "$($_.Hash.ToLowerInvariant())  $(Split-Path $_.Path -Leaf)" } |
             Set-Content -Path $sumPath -Encoding ASCII
 
@@ -99,8 +116,9 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $tag = $env:RELEASE_TAG
-          $exeAsset = "dist/release/WhatsMySpeed-$tag-win-x64.exe"
-          $zipAsset = "dist/release/WhatsMySpeed-$tag-win-x64.zip"
+          $exeAsset = "dist/release/WhatsMySpeed-$tag-win-x64-portable.exe"
+          $setupAsset = "dist/release/WhatsMySpeed-$tag-win-x64-setup.exe"
+          $zipAsset = "dist/release/WhatsMySpeed-$tag-win-x64-portable.zip"
           $sumAsset = "dist/release/checksums.txt"
 
           $prevEAP = $ErrorActionPreference
@@ -116,12 +134,12 @@ jobs:
             } else {
               Write-Host "Updating assets on existing published release $tag in place..."
             }
-            gh release upload $tag $exeAsset $zipAsset $sumAsset --clobber --repo $env:GITHUB_REPOSITORY
+            gh release upload $tag $exeAsset $setupAsset $zipAsset $sumAsset --clobber --repo $env:GITHUB_REPOSITORY
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } else {
             $ghArgs = @(
               'release', 'create', $tag,
-              $exeAsset, $zipAsset, $sumAsset,
+              $exeAsset, $setupAsset, $zipAsset, $sumAsset,
               '--title', "WhatsMySpeed $tag",
               '--generate-notes',
               '--repo', $env:GITHUB_REPOSITORY
