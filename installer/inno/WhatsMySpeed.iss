@@ -20,7 +20,7 @@ AppPublisher=WhatsMySpeed Contributors
 AppPublisherURL=https://github.com/theshubh77/WhatsMySpeed
 AppSupportURL=https://github.com/theshubh77/WhatsMySpeed/issues
 AppUpdatesURL=https://github.com/theshubh77/WhatsMySpeed/releases
-AppMutex=Local\WhatsMySpeed_SingleInstance_Mutex
+SetupMutex=Local\WhatsMySpeed_Setup_Mutex
 DefaultDirName={autopf}\WhatsMySpeed
 DefaultGroupName=WhatsMySpeed
 DisableProgramGroupPage=yes
@@ -72,9 +72,295 @@ Filename: "{app}\WhatsMySpeed.exe"; Description: "{cm:LaunchProgram,WhatsMySpeed
 
 [Code]
 const
+  WM_CLOSE = $0010;
+  PROCESS_QUERY_LIMITED_INFORMATION = $1000;
+  SYNCHRONIZE = $00100000;
+  WAIT_OBJECT_0 = 0;
+  SingleInstanceMutex = 'Local\WhatsMySpeed_SingleInstance_Mutex';
+  HostWindowClass = 'WhatsMySpeedHostWindow';
   RunRegKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
   StartupApprovedRunKey = 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run';
+  UninstallRegKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{E208ED6D-EF6E-4953-BAF1-16117F273C1E}_is1';
   AppRegValueName = 'WhatsMySpeed';
+  CloseTimeoutMs = 5000;
+  MutexWaitMs = 2000;
+
+function FindWindowExW(hwndParent, hwndChildAfter: HWND; lpszClass: string; lpszWindow: Longint): HWND;
+  external 'FindWindowExW@user32.dll stdcall';
+function GetWindowThreadProcessId(hWnd: HWND; var lpdwProcessId: DWORD): DWORD;
+  external 'GetWindowThreadProcessId@user32.dll stdcall';
+function PostMessageW(hWnd: HWND; Msg: UINT; wParam: Longint; lParam: Longint): Longint;
+  external 'PostMessageW@user32.dll stdcall';
+function IsWindow(hWnd: HWND): Longint;
+  external 'IsWindow@user32.dll stdcall';
+function OpenProcess(dwDesiredAccess: DWORD; bInheritHandle: Longint; dwProcessId: DWORD): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function CloseHandle(hObject: THandle): Longint;
+  external 'CloseHandle@kernel32.dll stdcall';
+function QueryFullProcessImageNameW(hProcess: THandle; dwFlags: DWORD; lpExeName: string; var lpdwSize: DWORD): Longint;
+  external 'QueryFullProcessImageNameW@kernel32.dll stdcall';
+function WaitForSingleObject(hHandle: THandle; dwMilliseconds: DWORD): DWORD;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+
+function NormalizePath(const P: string): string;
+var
+  S: string;
+begin
+  S := Trim(P);
+  if Copy(S, 1, 4) = '\\?\' then
+    Delete(S, 1, 4);
+  Result := LowerCase(RemoveBackslashUnlessRoot(S));
+end;
+
+function GetInstalledExePath(): string;
+begin
+  Result := NormalizePath(ExpandConstant('{app}')) + '\whatsmyspeed.exe';
+end;
+
+function GetProcessExePath(PID: DWORD): string;
+var
+  Proc: THandle;
+  Buf: string;
+  BufLen: DWORD;
+begin
+  Result := '';
+  if PID = 0 then
+    Exit;
+  Proc := OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, PID);
+  if Proc = 0 then
+    Exit;
+  try
+    BufLen := 1024;
+    SetLength(Buf, BufLen);
+    if QueryFullProcessImageNameW(Proc, 0, Buf, BufLen) <> 0 then
+    begin
+      SetLength(Buf, BufLen);
+      Result := NormalizePath(Buf);
+      Exit;
+    end;
+    BufLen := 32768;
+    SetLength(Buf, BufLen);
+    if QueryFullProcessImageNameW(Proc, 0, Buf, BufLen) <> 0 then
+    begin
+      SetLength(Buf, BufLen);
+      Result := NormalizePath(Buf);
+    end;
+  finally
+    CloseHandle(Proc);
+  end;
+end;
+
+function IsStoreExePath(const ExePath: string): Boolean;
+begin
+  Result := Pos('\windowsapps\', ExePath) > 0;
+end;
+
+function CloseWindowAndWait(Wnd: HWND; PID: DWORD; TimeoutMs: Integer): Boolean;
+var
+  WaitProc: THandle;
+  Elapsed: Integer;
+begin
+  Result := False;
+  if IsWindow(Wnd) = 0 then
+  begin
+    Result := True;
+    Exit;
+  end;
+  WaitProc := 0;
+  if PID <> 0 then
+    WaitProc := OpenProcess(SYNCHRONIZE, 0, PID);
+  try
+    if PostMessageW(Wnd, WM_CLOSE, 0, 0) = 0 then
+      Exit;
+    Elapsed := 0;
+    while (IsWindow(Wnd) <> 0) and (Elapsed < TimeoutMs) do
+    begin
+      Sleep(100);
+      Elapsed := Elapsed + 100;
+    end;
+    if IsWindow(Wnd) <> 0 then
+      Exit;
+    if (WaitProc <> 0) and (TimeoutMs > Elapsed) then
+    begin
+      if WaitForSingleObject(WaitProc, DWORD(TimeoutMs - Elapsed)) <> WAIT_OBJECT_0 then
+        Exit;
+    end;
+    Result := True;
+  finally
+    if WaitProc <> 0 then
+      CloseHandle(WaitProc);
+  end;
+end;
+
+function WaitForMutexClear(TimeoutMs: Integer): Boolean;
+var
+  Elapsed: Integer;
+begin
+  Elapsed := 0;
+  while CheckForMutexes(SingleInstanceMutex) and (Elapsed < TimeoutMs) do
+  begin
+    Sleep(100);
+    Elapsed := Elapsed + 100;
+  end;
+  Result := not CheckForMutexes(SingleInstanceMutex);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): string;
+var
+  Wnd: HWND;
+  PID: DWORD;
+  ExePath: string;
+  SawStore: Boolean;
+  CloseFailed: Boolean;
+  PromptMsg: string;
+  Choice: Integer;
+begin
+  Result := '';
+  NeedsRestart := False;
+
+  while True do
+  begin
+    SawStore := False;
+    CloseFailed := False;
+    Wnd := FindWindowExW(0, 0, HostWindowClass, 0);
+    while Wnd <> 0 do
+    begin
+      PID := 0;
+      GetWindowThreadProcessId(Wnd, PID);
+      ExePath := GetProcessExePath(PID);
+      if IsStoreExePath(ExePath) then
+      begin
+        SawStore := True;
+      end
+      else
+      begin
+        if not CloseWindowAndWait(Wnd, PID, CloseTimeoutMs) then
+          CloseFailed := True;
+      end;
+      if SawStore or CloseFailed then
+        Break;
+      Wnd := FindWindowExW(0, Wnd, HostWindowClass, 0);
+    end;
+
+    if SawStore then
+    begin
+      PromptMsg :=
+        'The Microsoft Store version of WhatsMySpeed is currently running.' + #13#10 + #13#10 +
+        'Please close it first (or uninstall it from Windows Settings > Apps if you are switching to the Setup version), then click Retry.';
+      if WizardSilent then
+      begin
+        Result := PromptMsg;
+        Exit;
+      end;
+      Choice := MsgBox(PromptMsg, mbInformation, MB_RETRYCANCEL);
+      if Choice = IDCANCEL then
+      begin
+        Result := 'Setup was cancelled because the Microsoft Store version of WhatsMySpeed is still running.';
+        Exit;
+      end;
+      Continue;
+    end;
+
+    if CloseFailed or (not WaitForMutexClear(MutexWaitMs)) then
+    begin
+      PromptMsg :=
+        'WhatsMySpeed is currently running and could not be closed automatically (for example, it may be running as Administrator or waiting on a dialog).' + #13#10 + #13#10 +
+        'Please close all running instances from the system tray and click Retry, or Cancel to exit.';
+      if WizardSilent then
+      begin
+        Result := PromptMsg;
+        Exit;
+      end;
+      Choice := MsgBox(PromptMsg, mbError, MB_RETRYCANCEL);
+      if Choice = IDCANCEL then
+      begin
+        Result := 'Setup was cancelled because WhatsMySpeed is still running.';
+        Exit;
+      end;
+      Continue;
+    end;
+
+    Break;
+  end;
+end;
+
+function InitializeUninstall(): Boolean;
+var
+  Wnd: HWND;
+  PID: DWORD;
+  ExePath: string;
+  OwnExe: string;
+  CloseFailed: Boolean;
+  PromptMsg: string;
+  Choice: Integer;
+begin
+  Result := True;
+  OwnExe := GetInstalledExePath();
+
+  while True do
+  begin
+    CloseFailed := False;
+    Wnd := FindWindowExW(0, 0, HostWindowClass, 0);
+    while Wnd <> 0 do
+    begin
+      PID := 0;
+      GetWindowThreadProcessId(Wnd, PID);
+      ExePath := GetProcessExePath(PID);
+      // Only auto-close this Setup install; leave separate Portable or MS Store copies running.
+      if (ExePath <> '') and (ExePath = OwnExe) then
+      begin
+        if not CloseWindowAndWait(Wnd, PID, CloseTimeoutMs) then
+        begin
+          CloseFailed := True;
+          Break;
+        end;
+      end;
+      Wnd := FindWindowExW(0, Wnd, HostWindowClass, 0);
+    end;
+
+    if not CloseFailed then
+      Exit;
+
+    PromptMsg :=
+      'WhatsMySpeed is currently running and could not be closed automatically (for example, it may be running as Administrator or waiting on a dialog).' + #13#10 + #13#10 +
+      'Please close it from the system tray and click Retry, or Cancel to exit uninstall.';
+    if UninstallSilent then
+    begin
+      Result := False;
+      Exit;
+    end;
+    Choice := MsgBox(PromptMsg, mbError, MB_RETRYCANCEL);
+    if Choice = IDCANCEL then
+    begin
+      Result := False;
+      Exit;
+    end;
+  end;
+end;
+
+function IsPortableInstanceRunning(): Boolean;
+var
+  Wnd: HWND;
+  PID: DWORD;
+  ExePath: string;
+  OwnExe: string;
+begin
+  Result := False;
+  OwnExe := GetInstalledExePath();
+  Wnd := FindWindowExW(0, 0, HostWindowClass, 0);
+  while Wnd <> 0 do
+  begin
+    PID := 0;
+    GetWindowThreadProcessId(Wnd, PID);
+    ExePath := GetProcessExePath(PID);
+    if (ExePath <> '') and (ExePath <> OwnExe) and (not IsStoreExePath(ExePath)) then
+    begin
+      Result := True;
+      Exit;
+    end;
+    Wnd := FindWindowExW(0, Wnd, HostWindowClass, 0);
+  end;
+end;
 
 function ShouldPurgeDataSilent(): Boolean;
 var
@@ -98,7 +384,7 @@ var
 begin
   if RegQueryStringValue(HKEY_CURRENT_USER, RunRegKey, AppRegValueName, RunVal) then
   begin
-    InstalledExe := LowerCase(ExpandConstant('{app}\WhatsMySpeed.exe'));
+    InstalledExe := GetInstalledExePath();
     RunVal := LowerCase(Trim(RunVal));
     // Only remove autostart if it points at this Setup install, preserving any separate portable copy.
     if (RunVal = InstalledExe) or (Pos('"' + InstalledExe + '"', RunVal) = 1) or (Pos(InstalledExe + ' ', RunVal) = 1) then
@@ -109,24 +395,46 @@ begin
   end;
 end;
 
-function PromptDeleteUserData(): Boolean;
+function PromptDeleteUserData(PortableRunning: Boolean): Boolean;
 var
   Form: TSetupForm;
   Heading: TNewStaticText;
   Body: TNewStaticText;
   DeleteCheck: TNewCheckBox;
   FinishBtn: TNewButton;
+  FormH: Integer;
+  CheckTop: Integer;
+  BtnTop: Integer;
+  BodyText: string;
 begin
   Result := False;
+  if PortableRunning then
+  begin
+    FormH := 196;
+    CheckTop := 116;
+    BtnTop := 154;
+    BodyText :=
+      'Your saved settings, traffic history, and crash logs are kept by default.' + #13#10 +
+      'Note: a portable copy of WhatsMySpeed is currently running and shares this folder.';
+  end
+  else
+  begin
+    FormH := 172;
+    CheckTop := 92;
+    BtnTop := 130;
+    BodyText :=
+      'Your saved settings, traffic history, and crash logs are kept by default so you can reinstall or upgrade without losing data.';
+  end;
+
 #if VER >= EncodeVer(6,6,0)
-  Form := CreateCustomForm(420, 168, True, True);
+  Form := CreateCustomForm(420, FormH, True, True);
 #else
   Form := CreateCustomForm;
 #endif
   try
 #if VER < EncodeVer(6,6,0)
     Form.ClientWidth := ScaleX(420);
-    Form.ClientHeight := ScaleY(168);
+    Form.ClientHeight := ScaleY(FormH);
 #endif
     Form.Caption := 'WhatsMySpeed Uninstall';
     Form.Position := poScreenCenter;
@@ -147,14 +455,17 @@ begin
     Body.Top := ScaleY(46);
     Body.Width := ScaleX(380);
     Body.AutoSize := False;
-    Body.Height := ScaleY(36);
+    if PortableRunning then
+      Body.Height := ScaleY(60)
+    else
+      Body.Height := ScaleY(38);
     Body.WordWrap := True;
-    Body.Caption := 'Your saved settings, traffic history, and crash logs are kept by default so you can reinstall or upgrade without losing data.';
+    Body.Caption := BodyText;
 
     DeleteCheck := TNewCheckBox.Create(Form);
     DeleteCheck.Parent := Form;
     DeleteCheck.Left := ScaleX(20);
-    DeleteCheck.Top := ScaleY(90);
+    DeleteCheck.Top := ScaleY(CheckTop);
     DeleteCheck.Width := ScaleX(380);
     DeleteCheck.Height := ScaleY(24);
     DeleteCheck.Caption := 'Also delete saved data (%APPDATA%\WhatsMySpeed)';
@@ -163,7 +474,7 @@ begin
     FinishBtn := TNewButton.Create(Form);
     FinishBtn.Parent := Form;
     FinishBtn.Left := ScaleX(312);
-    FinishBtn.Top := ScaleY(126);
+    FinishBtn.Top := ScaleY(BtnTop);
     FinishBtn.Width := ScaleX(88);
     FinishBtn.Height := ScaleY(26);
     FinishBtn.Caption := 'Finish';
@@ -181,6 +492,7 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: string;
+  Deleted: Boolean;
 begin
   if CurUninstallStep = usPostUninstall then
   begin
@@ -188,16 +500,19 @@ begin
     DataDir := ExpandConstant('{userappdata}\WhatsMySpeed');
     if DirExists(DataDir) then
     begin
+      Deleted := True;
       if UninstallSilent then
       begin
         if ShouldPurgeDataSilent() then
-          DelTree(DataDir, True, True, True);
+          Deleted := DelTree(DataDir, True, True, True);
       end
       else
       begin
-        if PromptDeleteUserData() then
-          DelTree(DataDir, True, True, True);
+        if PromptDeleteUserData(IsPortableInstanceRunning()) then
+          Deleted := DelTree(DataDir, True, True, True);
       end;
+      if (not Deleted) and (not UninstallSilent) then
+        MsgBox('Some files in ' + DataDir + ' could not be deleted (they may still be in use). You can remove that folder manually.', mbInformation, MB_OK);
     end;
   end;
 end;
