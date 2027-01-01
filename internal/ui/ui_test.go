@@ -5826,3 +5826,161 @@ func TestDisplayChangeRecoveryAndPopupFallback(t *testing.T) {
 		t.Fatalf("expected paintLayeredAt success in 1 call, got ok=%v calls=%d", ok, ulwCalls)
 	}
 }
+
+func TestPowerSessionAndDwmRecovery(t *testing.T) {
+	origTray := shellNotifyIconCall
+	defer func() { shellNotifyIconCall = origTray }()
+	shellNotifyIconCall = func(msg uint32, _ *notifyIconDataW) bool { return true }
+
+	type powerBroadcastMsg struct {
+		Header powerBroadcastSettingHeader
+		Value  uint32
+	}
+
+	// 1. parseConsoleDisplayState validates GUID, length, and null pointer.
+	if _, ok := parseConsoleDisplayState(0); ok {
+		t.Fatal("expected parseConsoleDisplayState(0) to return false")
+	}
+	validOn := powerBroadcastMsg{
+		Header: powerBroadcastSettingHeader{PowerSetting: guidConsoleDisplayState, DataLength: 4},
+		Value:  1,
+	}
+	if st, ok := parseConsoleDisplayState(uintptr(unsafe.Pointer(&validOn))); !ok || st != 1 {
+		t.Fatalf("parseConsoleDisplayState(on) = (%d, %v), want (1, true)", st, ok)
+	}
+	validOff := powerBroadcastMsg{
+		Header: powerBroadcastSettingHeader{PowerSetting: guidConsoleDisplayState, DataLength: 4},
+		Value:  0,
+	}
+	if st, ok := parseConsoleDisplayState(uintptr(unsafe.Pointer(&validOff))); !ok || st != 0 {
+		t.Fatalf("parseConsoleDisplayState(off) = (%d, %v), want (0, true)", st, ok)
+	}
+	badLen := powerBroadcastMsg{
+		Header: powerBroadcastSettingHeader{PowerSetting: guidConsoleDisplayState, DataLength: 2},
+		Value:  1,
+	}
+	if _, ok := parseConsoleDisplayState(uintptr(unsafe.Pointer(&badLen))); ok {
+		t.Fatal("expected parseConsoleDisplayState with DataLength < 4 to return false")
+	}
+	wrongGUID := powerBroadcastMsg{
+		Header: powerBroadcastSettingHeader{PowerSetting: windows.GUID{Data1: 0x12345678}, DataLength: 4},
+		Value:  1,
+	}
+	if _, ok := parseConsoleDisplayState(uintptr(unsafe.Pointer(&wrongGUID))); ok {
+		t.Fatal("expected parseConsoleDisplayState with wrong GUID to return false")
+	}
+
+	token, err := StartupGDIPlus()
+	if err != nil {
+		t.Fatalf("StartupGDIPlus failed: %v", err)
+	}
+	defer ShutdownGDIPlus(token)
+
+	cfg := config.Default()
+	cfg.DisplayMode = config.ModeHide
+	app := NewApp(cfg, filepath.Join(t.TempDir(), "config.json"), network.NewMonitor(), false)
+	app.fontFamily = ResolveTaskbarFontName()
+	app.tray = NewTrayManager(0)
+	defer app.tray.Remove()
+	defer app.releaseRenderResources()
+
+	const fakeHWND uintptr = 0x7777
+	seed := func() {
+		app.hwnd = fakeHWND
+		app.attachedParent = 0x8888
+		app.forcePopupFallbackForParent = 0x8888
+		app.isVisible = true
+		app.hasPos = true
+		app.lastTraySpan = 240
+		app.lastMonitorRect = rect{Left: 0, Top: 0, Right: 1920, Bottom: 1080}
+	}
+
+	// Display off (0) and dim (2) must NOT churn/recreate the overlay.
+	validDim := powerBroadcastMsg{
+		Header: powerBroadcastSettingHeader{PowerSetting: guidConsoleDisplayState, DataLength: 4},
+		Value:  2,
+	}
+	for _, msg := range []*powerBroadcastMsg{&validOff, &validDim} {
+		seed()
+		if ret := app.handleMessage(0, wmPowerBroadcast, pbtPowerSettingChange, uintptr(unsafe.Pointer(msg))); ret != 1 {
+			t.Fatalf("pbtPowerSettingChange(val=%d) returned %d, want 1", msg.Value, ret)
+		}
+		if app.hwnd != fakeHWND || app.lastTraySpan != 240 {
+			t.Fatalf("display off/dim (val=%d) unexpectedly reset overlay state: hwnd=%x span=%d", msg.Value, app.hwnd, app.lastTraySpan)
+		}
+	}
+
+	// Display ON (1) must trigger clean recovery.
+	seed()
+	if ret := app.handleMessage(0, wmPowerBroadcast, pbtPowerSettingChange, uintptr(unsafe.Pointer(&validOn))); ret != 1 {
+		t.Fatalf("pbtPowerSettingChange(on) returned %d, want 1", ret)
+	}
+	if app.hwnd != 0 || app.attachedParent != 0 || app.forcePopupFallbackForParent != 0 || app.lastTraySpan != 0 || !app.lastMonitorRect.Empty() {
+		t.Fatalf("display on did not reset stale overlay state: hwnd=%x parent=%x fb=%x span=%d",
+			app.hwnd, app.attachedParent, app.forcePopupFallbackForParent, app.lastTraySpan)
+	}
+
+	// Unrelated WTS session event (e.g., WTS_SESSION_LOCK = 0x7) must NOT recreate.
+	seed()
+	if ret := app.handleMessage(0, wmWTSSessionChange, 0x7, 0); ret != 0 {
+		t.Fatalf("wmWTSSessionChange(lock) returned %d, want 0", ret)
+	}
+	if app.hwnd != fakeHWND || app.lastTraySpan != 240 {
+		t.Fatalf("WTS lock unexpectedly reset overlay state: hwnd=%x span=%d", app.hwnd, app.lastTraySpan)
+	}
+
+	// Unlock, console connect, remote connect, DWM composition reset, and late settle timer must recover.
+	for _, tc := range []struct {
+		name   string
+		msg    uint32
+		wParam uintptr
+	}{
+		{"WTS_SESSION_UNLOCK", wmWTSSessionChange, wtsSessionUnlock},
+		{"WTS_CONSOLE_CONNECT", wmWTSSessionChange, wtsConsoleConnect},
+		{"WTS_REMOTE_CONNECT", wmWTSSessionChange, wtsRemoteConnect},
+		{"WM_DWMCOMPOSITIONCHANGED", wmDwmCompositionChanged, 0},
+		{"timerDisplaySettleID", wmTimer, timerDisplaySettleID},
+	} {
+		seed()
+		if ret := app.handleMessage(0, tc.msg, tc.wParam, 0); ret != 0 {
+			t.Fatalf("%s returned %d, want 0", tc.name, ret)
+		}
+		if app.hwnd != 0 || app.attachedParent != 0 || app.forcePopupFallbackForParent != 0 ||
+			app.lastTraySpan != 0 || !app.lastMonitorRect.Empty() || app.userClosing {
+			t.Fatalf("%s did not cleanly reset stale state: hwnd=%x parent=%x fb=%x span=%d closing=%v",
+				tc.name, app.hwnd, app.attachedParent, app.forcePopupFallbackForParent, app.lastTraySpan, app.userClosing)
+		}
+	}
+
+	// Verify live registration/unregistration APIs work cleanly on a temporary window.
+	if err := app.createHostWindow(); err != nil {
+		t.Fatalf("createHostWindow failed: %v", err)
+	}
+	defer func() {
+		if app.hostHWND != 0 {
+			_, _, _ = procDestroyWindow.Call(app.hostHWND)
+			app.hostHWND = 0
+		}
+	}()
+	if procRegisterPowerSettingNotification.Find() == nil {
+		h, _, _ := procRegisterPowerSettingNotification.Call(
+			app.hostHWND,
+			uintptr(unsafe.Pointer(&guidConsoleDisplayState)),
+			deviceNotifyWindowHandle,
+		)
+		if h == 0 {
+			t.Fatal("RegisterPowerSettingNotification(GUID_CONSOLE_DISPLAY_STATE) returned 0")
+		}
+		if ok, _, _ := procUnregisterPowerSettingNotification.Call(h); ok == 0 {
+			t.Fatal("UnregisterPowerSettingNotification failed")
+		}
+	}
+	if procWTSRegisterSessionNotification.Find() == nil {
+		if ok, _, _ := procWTSRegisterSessionNotification.Call(app.hostHWND, notifyForThisSession); ok == 0 {
+			t.Fatal("WTSRegisterSessionNotification failed")
+		}
+		if ok, _, _ := procWTSUnRegisterSessionNotification.Call(app.hostHWND); ok == 0 {
+			t.Fatal("WTSUnRegisterSessionNotification failed")
+		}
+	}
+}

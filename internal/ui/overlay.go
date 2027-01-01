@@ -22,12 +22,14 @@ const (
 	timerSampleID      = 1
 	timerZOrderID      = 2
 	timerReassertID    = 3
-	timerValueFadeID   = 5
-	timerWakeRecoverID = 6
-	zOrderIntervalMs   = 200
-	reassertDelayMs    = 50
-	valueFadeTickMs    = 10
-	wakeRecoverDelayMs = 2500
+	timerValueFadeID     = 5
+	timerWakeRecoverID   = 6
+	timerDisplaySettleID = 7
+	zOrderIntervalMs     = 200
+	reassertDelayMs      = 50
+	valueFadeTickMs      = 10
+	wakeRecoverDelayMs   = 2500
+	displaySettleDelayMs = 5500
 )
 
 func valueAnimDuration(anim config.ValueAnimation) time.Duration {
@@ -131,6 +133,8 @@ type App struct {
 	foregroundHook              uintptr
 	explorerHook                uintptr
 	explorerPID                 uint32
+	displayPowerNotify          uintptr
+	wtsRegistered               bool
 	taskbarHWND                 uintptr
 	lastTaskbarRect             rect
 	lastMonitorRect             rect
@@ -295,6 +299,34 @@ func (a *App) Run() error {
 	a.ensureWinEventHooks(a.taskbarHWND)
 	defer a.uninstallWinEventHooks()
 
+	if procRegisterPowerSettingNotification.Find() == nil {
+		h, _, _ := procRegisterPowerSettingNotification.Call(
+			a.hostHWND,
+			uintptr(unsafe.Pointer(&guidConsoleDisplayState)),
+			deviceNotifyWindowHandle,
+		)
+		if h != 0 {
+			a.displayPowerNotify = h
+			defer func() {
+				if a.displayPowerNotify != 0 && procUnregisterPowerSettingNotification.Find() == nil {
+					_, _, _ = procUnregisterPowerSettingNotification.Call(a.displayPowerNotify)
+					a.displayPowerNotify = 0
+				}
+			}()
+		}
+	}
+	if procWTSRegisterSessionNotification.Find() == nil {
+		if ok, _, _ := procWTSRegisterSessionNotification.Call(a.hostHWND, notifyForThisSession); ok != 0 {
+			a.wtsRegistered = true
+			defer func() {
+				if a.wtsRegistered && a.hostHWND != 0 && procWTSUnRegisterSessionNotification.Find() == nil {
+					_, _, _ = procWTSUnRegisterSessionNotification.Call(a.hostHWND)
+					a.wtsRegistered = false
+				}
+			}()
+		}
+	}
+
 	_, _, _ = procSetTimer.Call(a.hostHWND, timerSampleID, uintptr(a.sampleIntervalMs()), 0)
 	defer procKillTimer.Call(a.hostHWND, timerSampleID)
 	_, _, _ = procSetTimer.Call(a.hostHWND, timerZOrderID, zOrderIntervalMs, 0)
@@ -303,6 +335,7 @@ func (a *App) Run() error {
 	defer procKillTimer.Call(a.hostHWND, timerTooltipID)
 	defer procKillTimer.Call(a.hostHWND, timerValueFadeID)
 	defer procKillTimer.Call(a.hostHWND, timerWakeRecoverID)
+	defer procKillTimer.Call(a.hostHWND, timerDisplaySettleID)
 
 	var m msg
 	for {
@@ -457,6 +490,8 @@ func (a *App) recoverOverlayAndTaskbar(forceTrayReadd bool, settleDur time.Durat
 	a.renderAndPosition()
 	if armDelayed && a.hostHWND != 0 {
 		_, _, _ = procSetTimer.Call(a.hostHWND, timerWakeRecoverID, wakeRecoverDelayMs, 0)
+		// Second delayed settle handles slow DisplayPort / HDR / dock handshakes (>2.5s).
+		_, _, _ = procSetTimer.Call(a.hostHWND, timerDisplaySettleID, displaySettleDelayMs, 0)
 	}
 }
 
@@ -493,6 +528,12 @@ func (a *App) handleMessage(hwnd uintptr, message uint32, wParam, lParam uintptr
 		case timerWakeRecoverID:
 			if a.hostHWND != 0 {
 				_, _, _ = procKillTimer.Call(a.hostHWND, timerWakeRecoverID)
+			}
+			a.recoverOverlayAndTaskbar(true, 0, false)
+			a.updateTrayTooltip()
+		case timerDisplaySettleID:
+			if a.hostHWND != 0 {
+				_, _, _ = procKillTimer.Call(a.hostHWND, timerDisplaySettleID)
 			}
 			a.recoverOverlayAndTaskbar(true, 0, false)
 			a.updateTrayTooltip()
@@ -662,11 +703,22 @@ func (a *App) handleMessage(hwnd uintptr, message uint32, wParam, lParam uintptr
 		}
 		return 0
 
-	case wmDisplayChange, wmDpiChanged, wmDpiChangedAfterParent:
+	case wmDisplayChange, wmDpiChanged, wmDpiChangedAfterParent, wmDwmCompositionChanged:
 		a.recoverOverlayAndTaskbar(false, 15*time.Second, true)
 		a.syncTooltipOnTick()
 		if a.settings != nil {
 			a.settings.RefreshAppearance()
+		}
+		return 0
+
+	case wmWTSSessionChange:
+		if wParam == wtsSessionUnlock || wParam == wtsConsoleConnect || wParam == wtsRemoteConnect {
+			a.recoverOverlayAndTaskbar(true, 15*time.Second, true)
+			a.updateTrayTooltip()
+			a.syncTooltipOnTick()
+			if a.settings != nil {
+				a.settings.RefreshAppearance()
+			}
 		}
 		return 0
 
@@ -690,6 +742,7 @@ func (a *App) handleMessage(hwnd uintptr, message uint32, wParam, lParam uintptr
 		if wParam == pbtApmSuspend {
 			if a.hostHWND != 0 {
 				_, _, _ = procKillTimer.Call(a.hostHWND, timerWakeRecoverID)
+				_, _, _ = procKillTimer.Call(a.hostHWND, timerDisplaySettleID)
 			}
 			a.stopValueFade()
 			a.monitor.Reset()
@@ -697,6 +750,13 @@ func (a *App) handleMessage(hwnd uintptr, message uint32, wParam, lParam uintptr
 			a.syncDisplayedBaseline()
 			a.updateTrayTooltip()
 			a.renderAndPosition()
+			return 1
+		}
+		if wParam == pbtPowerSettingChange {
+			if state, ok := parseConsoleDisplayState(lParam); ok && state == 1 {
+				a.recoverOverlayAndTaskbar(true, 15*time.Second, true)
+				a.updateTrayTooltip()
+			}
 			return 1
 		}
 		if wParam == pbtApmResumeAutomatic || wParam == pbtApmResumeSuspend {
@@ -722,6 +782,7 @@ func (a *App) handleMessage(hwnd uintptr, message uint32, wParam, lParam uintptr
 			a.userClosing = true
 			if a.hostHWND != 0 {
 				_, _, _ = procKillTimer.Call(a.hostHWND, timerWakeRecoverID)
+				_, _, _ = procKillTimer.Call(a.hostHWND, timerDisplaySettleID)
 			}
 			globalTrayProbe.Stop()
 			a.uninstallWinEventHooks()
@@ -748,6 +809,7 @@ func (a *App) handleMessage(hwnd uintptr, message uint32, wParam, lParam uintptr
 		UnregisterAppRestart()
 		if a.hostHWND != 0 {
 			_, _, _ = procKillTimer.Call(a.hostHWND, timerWakeRecoverID)
+			_, _, _ = procKillTimer.Call(a.hostHWND, timerDisplaySettleID)
 		}
 		if a.settings != nil {
 			a.settings.CancelSpeedTest()
@@ -2097,6 +2159,16 @@ func (a *App) positionOverlay(repaint bool) {
 			attachHWND = 0
 		}
 	}
+	if a.hwnd != 0 && (isWindowCloaked(a.hwnd) || (a.attachedParent != 0 && (getWindowStyle(a.hwnd)&wsChild) == 0)) {
+		a.recreateOverlayWindow()
+		if !a.ensureOverlayWindow() {
+			return
+		}
+		a.lastTaskbarRect = info.TaskbarRect
+		if !info.MonitorRect.Empty() {
+			a.lastMonitorRect = info.MonitorRect
+		}
+	}
 	a.attachToTaskbar(attachHWND)
 
 	paintX, paintY := x, y
@@ -2114,6 +2186,7 @@ func (a *App) positionOverlay(repaint bool) {
 	}
 
 	winVisible := isWindowActuallyVisible(a.hwnd)
+	wasHidden := !a.isVisible || !winVisible
 	curRect, hasCurRect := getWindowRect(a.hwnd)
 	drifted := hasCurRect && (curRect.Left != x || curRect.Top != y || curRect.Width() != a.metrics.width || curRect.Height() != a.metrics.height)
 	posChanged := !a.hasPos ||
@@ -2125,7 +2198,7 @@ func (a *App) positionOverlay(repaint bool) {
 		a.lastW != a.metrics.width ||
 		a.lastH != a.metrics.height
 
-	if repaint || !a.isVisible || !winVisible || posChanged {
+	if repaint || wasHidden || posChanged {
 		if !a.paintLayeredAt(paintX, paintY) && a.attachedParent != 0 {
 			a.forcePopupFallbackForParent = a.attachedParent
 			a.attachToTaskbar(0)
@@ -2137,18 +2210,19 @@ func (a *App) positionOverlay(repaint bool) {
 		}
 	}
 
-	if !a.isVisible || !winVisible {
+	if wasHidden {
 		_, _, _ = procShowWindow.Call(a.hwnd, swShowNoActive)
 		a.isVisible = true
 		posChanged = true
 	}
 
+	swpOK := uintptr(1)
 	if posChanged {
 		flags := uintptr(swpNoActivate)
 		if !winVisible {
 			flags |= swpShowWindow
 		}
-		_, _, _ = procSetWindowPos.Call(
+		swpOK, _, _ = procSetWindowPos.Call(
 			a.hwnd,
 			zAfter,
 			uintptr(paintX),
@@ -2158,12 +2232,23 @@ func (a *App) positionOverlay(repaint bool) {
 			flags,
 		)
 	} else if !aboveTarget {
-		_, _, _ = procSetWindowPos.Call(
+		swpOK, _, _ = procSetWindowPos.Call(
 			a.hwnd,
 			zAfter,
 			0, 0, 0, 0,
 			swpNoMove|swpNoSize|swpNoActivate,
 		)
+	}
+	if swpOK == 0 {
+		a.hasPos = false
+		if a.attachedParent != 0 {
+			a.forcePopupFallbackForParent = a.attachedParent
+		}
+		return
+	}
+	if wasHidden {
+		// Re-commit the layered surface once visible so slow sample rates (e.g., 5s) never wait blank.
+		_ = a.paintLayeredAt(paintX, paintY)
 	}
 
 	if a.attachedParent == 0 && (posChanged || !aboveTarget) && info.TaskbarHWND != 0 && !isWindowAbove(a.hwnd, info.TaskbarHWND) {

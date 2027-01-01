@@ -64,11 +64,13 @@ const (
 	wmMouseWheel            = 0x020A
 	wmCaptureChanged        = 0x0215
 	wmPowerBroadcast        = 0x0218
+	wmWTSSessionChange      = 0x02B1
 	wmMouseLeave            = 0x02A3
 	wmDpiChanged            = 0x02E0
 	wmDpiChangedAfterParent = 0x02E3
 	wmPrintClient           = 0x0318
 	wmThemeChanged          = 0x031A
+	wmDwmCompositionChanged = 0x031E
 	wmUser                  = 0x0400
 	wmApp                   = 0x8000
 
@@ -119,6 +121,13 @@ const (
 	pbtApmSuspend         = 0x0004
 	pbtApmResumeSuspend   = 0x0007
 	pbtApmResumeAutomatic = 0x0012
+	pbtPowerSettingChange = 0x8013
+
+	deviceNotifyWindowHandle = 0
+	notifyForThisSession     = 0
+	wtsConsoleConnect        = 0x1
+	wtsRemoteConnect         = 0x3
+	wtsSessionUnlock         = 0x8
 
 	spiGetHighContrast = 0x0042
 	hcfHighContrastOn  = 0x00000001
@@ -158,6 +167,7 @@ const (
 
 	gwHwndNext = 2
 
+	monitorDefaultToNull    = 0
 	monitorDefaultToNearest = 2
 
 	smCxScreen    = 0
@@ -240,6 +250,7 @@ var (
 	modComctl32 = windows.NewLazySystemDLL("comctl32.dll")
 	modComdlg32 = windows.NewLazySystemDLL("comdlg32.dll")
 	modUxtheme  = windows.NewLazySystemDLL("uxtheme.dll")
+	modWtsapi32 = windows.NewLazySystemDLL("wtsapi32.dll")
 
 	procGetModuleHandleW              = modKernel32.NewProc("GetModuleHandleW")
 	procRtlMoveMemory                 = modKernel32.NewProc("RtlMoveMemory")
@@ -315,6 +326,11 @@ var (
 	procGetWindowRgnBox               = modUser32.NewProc("GetWindowRgnBox")
 	procSetWindowRgn                  = modUser32.NewProc("SetWindowRgn")
 	procMessageBoxW                   = modUser32.NewProc("MessageBoxW")
+	procRegisterPowerSettingNotification   = modUser32.NewProc("RegisterPowerSettingNotification")
+	procUnregisterPowerSettingNotification = modUser32.NewProc("UnregisterPowerSettingNotification")
+
+	procWTSRegisterSessionNotification   = modWtsapi32.NewProc("WTSRegisterSessionNotification")
+	procWTSUnRegisterSessionNotification = modWtsapi32.NewProc("WTSUnRegisterSessionNotification")
 
 	procCreateCompatibleDC  = modGdi32.NewProc("CreateCompatibleDC")
 	procDeleteDC            = modGdi32.NewProc("DeleteDC")
@@ -826,6 +842,35 @@ func copyNMCustomDrawFromLParam(lParam uintptr) (nmCustomDraw, bool) {
 	var nm nmCustomDraw
 	_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&nm)), lParam, unsafe.Sizeof(nm))
 	return nm, true
+}
+
+var guidConsoleDisplayState = windows.GUID{
+	Data1: 0x6fe69556,
+	Data2: 0x704a,
+	Data3: 0x47a0,
+	Data4: [8]byte{0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47},
+}
+
+type powerBroadcastSettingHeader struct {
+	PowerSetting windows.GUID
+	DataLength   uint32
+}
+
+// parseConsoleDisplayState extracts the DWORD display state (0=off, 1=on, 2=dimmed)
+// from a PBT_POWERSETTINGCHANGE lParam when it carries GUID_CONSOLE_DISPLAY_STATE.
+func parseConsoleDisplayState(lParam uintptr) (uint32, bool) {
+	if lParam == 0 || procRtlMoveMemory.Find() != nil {
+		return 0, false
+	}
+	var hdr powerBroadcastSettingHeader
+	hdrSize := unsafe.Sizeof(hdr)
+	_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&hdr)), lParam, hdrSize)
+	if hdr.PowerSetting != guidConsoleDisplayState || hdr.DataLength < 4 {
+		return 0, false
+	}
+	var state uint32
+	_, _, _ = procRtlMoveMemory.Call(uintptr(unsafe.Pointer(&state)), lParam+hdrSize, unsafe.Sizeof(state))
+	return state, true
 }
 
 func isTaskbarRegionClippingChild(taskbarHWND uintptr, localChild rect) bool {
