@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -174,7 +175,7 @@ func TestMeasureDownloadAbortsEarlyWhenAllStreamsFail(t *testing.T) {
 }
 
 func TestUploadPayloadReaderIncompressibleAndExactCount(t *testing.T) {
-	var total atomic.Int64
+	var total phaseByteCounter
 	const wantBytes int64 = 150_000
 	r := &uploadPayloadReader{
 		remaining: wantBytes,
@@ -185,8 +186,8 @@ func TestUploadPayloadReaderIncompressibleAndExactCount(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected read error: %v", err)
 	}
-	if int64(len(got)) != wantBytes || total.Load() != wantBytes {
-		t.Fatalf("read %d bytes (counter=%d), want %d", len(got), total.Load(), wantBytes)
+	if int64(len(got)) != wantBytes || total.load() != wantBytes {
+		t.Fatalf("read %d bytes (counter=%d), want %d", len(got), total.load(), wantBytes)
 	}
 
 	// Ensure bytes are pseudo-random (not all zeros or single repeated byte).
@@ -329,8 +330,8 @@ func TestAdaptiveMultiGigStreamScaling(t *testing.T) {
 }
 
 func TestUploadPayloadReaderRollback(t *testing.T) {
-	var total atomic.Int64
-	total.Add(5000) // simulate bytes contributed by another stream
+	var total phaseByteCounter
+	total.add(5000) // simulate bytes contributed by another stream
 
 	r := &uploadPayloadReader{
 		remaining: 64 * 1024,
@@ -341,14 +342,14 @@ func TestUploadPayloadReaderRollback(t *testing.T) {
 	if err != nil || n != len(buf) {
 		t.Fatalf("Read() = (%d, %v), want (%d, nil)", n, err, len(buf))
 	}
-	if got := total.Load(); got != 5000+int64(n) {
+	if got := total.load(); got != 5000+int64(n) {
 		t.Fatalf("counter after Read = %d, want %d", got, 5000+int64(n))
 	}
 
 	// Rollback must subtract only this reader's bytes and be idempotent.
 	r.rollback()
 	r.rollback()
-	if got := total.Load(); got != 5000 {
+	if got := total.load(); got != 5000 {
 		t.Fatalf("counter after rollback = %d, want 5000", got)
 	}
 
@@ -357,8 +358,80 @@ func TestUploadPayloadReaderRollback(t *testing.T) {
 	if n != 0 || !errors.Is(err, errUploadAborted) {
 		t.Fatalf("Read after rollback = (%d, %v), want (0, %v)", n, err, errUploadAborted)
 	}
-	if got := total.Load(); got != 5000 {
+	if got := total.load(); got != 5000 {
 		t.Fatalf("counter mutated after rollback: got %d, want 5000", got)
+	}
+
+	// Concurrent Read and rollback must leave no leaked bytes and stay race-free.
+	t.Run("concurrent read and rollback", func(t *testing.T) {
+		for i := 0; i < 64; i++ {
+			var c phaseByteCounter
+			c.add(1024)
+			rd := &uploadPayloadReader{
+				remaining: 1024 * 1024,
+				counter:   &c,
+			}
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				tmp := make([]byte, 4096)
+				for {
+					if _, rErr := rd.Read(tmp); rErr != nil {
+						return
+					}
+				}
+			}()
+			go func() {
+				defer wg.Done()
+				time.Sleep(time.Microsecond)
+				rd.rollback()
+			}()
+			wg.Wait()
+			if got := c.load(); got != 1024 {
+				t.Fatalf("iteration %d: counter = %d, want 1024", i, got)
+			}
+		}
+	})
+}
+
+func TestPhaseByteCounterWarmupRollbackPreservesHealthyStream(t *testing.T) {
+	var c phaseByteCounter
+
+	// Stream A sends 10 MB during warmup; Stream B has not started yet.
+	streamA := &uploadPayloadReader{remaining: 10 * 1024 * 1024, counter: &c}
+	if _, err := io.Copy(io.Discard, streamA); err != nil {
+		t.Fatalf("streamA read failed: %v", err)
+	}
+	if snap := c.markWarmupDone(); snap != 10*1024*1024 {
+		t.Fatalf("warmup snapshot = %d, want %d", snap, 10*1024*1024)
+	}
+
+	// Stream B successfully sends 6 MB after warmup ends.
+	const healthyPostWarmup = 6 * 1024 * 1024
+	streamB := &uploadPayloadReader{remaining: healthyPostWarmup, counter: &c}
+	if _, err := io.Copy(io.Discard, streamB); err != nil {
+		t.Fatalf("streamB read failed: %v", err)
+	}
+
+	// Stream A now fails and rolls back its pre-warmup 10 MB.
+	// Stream B's 6 MB post-warmup delta must remain intact (not swallowed into warmupBaseline).
+	streamA.rollback()
+	total, warmupBase, done := c.snapshot()
+	if !done || total != healthyPostWarmup || warmupBase != 0 || total-warmupBase != healthyPostWarmup {
+		t.Fatalf("after warmup rollback: total=%d warmupBase=%d done=%v delta=%d, want total=%d warmupBase=0 delta=%d",
+			total, warmupBase, done, total-warmupBase, healthyPostWarmup, healthyPostWarmup)
+	}
+
+	// A post-warmup failure (Stream C) rolls back only post-warmup bytes, keeping warmupBase intact.
+	streamC := &uploadPayloadReader{remaining: 2 * 1024 * 1024, counter: &c}
+	if _, err := io.Copy(io.Discard, streamC); err != nil {
+		t.Fatalf("streamC read failed: %v", err)
+	}
+	streamC.rollback()
+	total, warmupBase, _ = c.snapshot()
+	if total != healthyPostWarmup || warmupBase != 0 {
+		t.Fatalf("after post-warmup rollback: total=%d warmupBase=%d, want (%d, 0)", total, warmupBase, healthyPostWarmup)
 	}
 }
 
@@ -410,8 +483,15 @@ func TestMeasureUploadRetryRollsBackFailedAttempts(t *testing.T) {
 		UploadChunkBytes: chunkSize,
 		Client:           client,
 	}
-	_, moved, _, _ := measureUpload(ctx, opts, nil)
+	_, moved, _, err := measureUpload(ctx, opts, func(_, mbps float64, movedBytes int64, _ []float64) {
+		if mbps < 0 || movedBytes < 0 {
+			t.Errorf("negative progress update during rollback: mbps=%.2f movedBytes=%d", mbps, movedBytes)
+		}
+	})
 
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled after post-OK cancel, got %v", err)
+	}
 	if attempts.Load() != 3 {
 		t.Fatalf("expected 3 attempts (429, 503, 200), got %d", attempts.Load())
 	}
