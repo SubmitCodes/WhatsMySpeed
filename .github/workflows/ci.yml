@@ -49,3 +49,20 @@ jobs:
           $ErrorActionPreference = 'Stop'
           .\build.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build setup installer (smoke test)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $isccCandidates = @(
+            (Get-Command ISCC.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source -ErrorAction SilentlyContinue),
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          )
+          $iscc = $isccCandidates | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          .\build-setup.ps1 -ExePath 'WhatsMySpeed.exe'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
