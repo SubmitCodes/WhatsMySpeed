@@ -17,7 +17,8 @@
 ## ⬇️ Install
 
 - **Microsoft Store (Recommended):** [Download WhatsMySpeed](https://apps.microsoft.com/store/detail/9NJJNDC6VC3Q?cid=DevShareMCLPCS) for automatic updates and clean uninstall.
-- **Standalone EXE / ZIP:** Download the latest portable build from [GitHub Releases](https://github.com/theshubh77/WhatsMySpeed/releases/latest).
+- **Setup Installer:** Download `WhatsMySpeed-v*-win-x64-setup.exe` from [GitHub Releases](https://github.com/theshubh77/WhatsMySpeed/releases/latest) for a per-user install with no admin prompt.
+- **Portable EXE / ZIP:** Download `WhatsMySpeed-v*-win-x64-portable.exe` or `.zip` from [GitHub Releases](https://github.com/theshubh77/WhatsMySpeed/releases/latest).
 
 ## 📸 Screenshots
 
@@ -101,7 +102,9 @@ WhatsMySpeed/
 ├── assets/                 # App icon (.ico, .png, .svg) and embedded Phosphor SVGs
 ├── cmd/whatsmyspeed/       # Entry point, single-instance guard, manifest & Win32 resources
 ├── docs/screenshots/       # Showcase screenshots for README
-├── installer/msix/         # Template MSIX manifest and Store tile assets
+├── installer/
+│   ├── inno/               # Inno Setup 6 script for per-user Windows installer
+│   └── msix/               # Template MSIX manifest and Store tile assets
 ├── internal/
 │   ├── config/             # Local settings and Start with Windows
 │   ├── history/            # Local usage and speed test history
@@ -110,6 +113,7 @@ WhatsMySpeed/
 │   └── ui/                 # Taskbar overlay, tray menu, and app window
 ├── CHANGELOG.md            # Release notes
 ├── build.ps1               # Build standalone WhatsMySpeed.exe
+├── build-setup.ps1         # Build Windows Setup installer (requires Inno Setup 6)
 └── build-msix.ps1          # Build MSIX installer
 ```
 
@@ -122,7 +126,7 @@ Build an MSIX package:
 Override Store identity flags when packaging a release:
 
 ```powershell
-.\build-msix.ps1 -IdentityName "YourPublisher.WhatsMySpeed" -Publisher "CN=YOUR_PUBLISHER_ID" -PublisherDisplayName "Your Publisher Name" -Version "2.2.1.0"
+.\build-msix.ps1 -IdentityName "YourPublisher.WhatsMySpeed" -Publisher "CN=YOUR_PUBLISHER_ID" -PublisherDisplayName "Your Publisher Name" -Version "2.3.0.0"
 ```
 
 </details>

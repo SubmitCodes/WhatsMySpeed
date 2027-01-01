@@ -3469,8 +3469,8 @@ func TestWindows10TaskbarAndDarkModeFallbacks(t *testing.T) {
 }
 
 func TestAboutTabNavigationAndRendering(t *testing.T) {
-	if config.AppVersion != "2.2.1" {
-		t.Fatalf("expected config.AppVersion=2.2.1, got %q", config.AppVersion)
+	if config.AppVersion != "2.3.0" {
+		t.Fatalf("expected config.AppVersion=2.3.0, got %q", config.AppVersion)
 	}
 	if int(tabAbout) >= len((&SettingsWindow{}).pageScroll) {
 		t.Fatalf("tabAbout (%d) exceeds pageScroll capacity", tabAbout)

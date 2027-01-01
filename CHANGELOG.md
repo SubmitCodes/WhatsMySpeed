@@ -1,5 +1,14 @@
 # Changelog
 
+## v2.3.0 (January 1, 2027)
+
+- Added a **Windows Setup installer** (`-setup.exe`) alongside the portable `.exe` and `.zip` builds on GitHub Releases: per-user install (no admin prompt), clean upgrades with graceful auto-close (leaving separate Microsoft Store copies untouched), and an uninstall prompt with an unchecked-by-default option to delete saved data.
+- Added an option to **hide the system tray icon** under **Customize -> Unit -> Advanced** and the right-click menu (automatically kept on whenever the taskbar widget is hidden).
+- Fixed the taskbar meter disappearing after turning a monitor off and back on (dual monitors), display/DPI/work-area changes, session unlocks, or DWM resets, with popup fallback if child attachment fails.
+- Improved **StartAllBack** taskbar compatibility and DeskBand avoidance on Windows 10 and Windows 11.
+- Fixed speed test upload accounting to roll back bytes from failed upload chunks while preserving healthy parallel-stream traffic.
+- Resolved stability, concurrency, proxy, history, autostart (`StartupApproved`), High Contrast menu, and RTL taskbar bugs, and reduced idle memory allocations.
+
 ## v2.2.1 (December 28, 2026)
 
 - Fixed a rare image decoding crash (`0xc0000005`) that could close the app during icon or logo redraws.

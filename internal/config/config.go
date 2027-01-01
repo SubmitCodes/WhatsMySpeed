@@ -16,7 +16,7 @@ import (
 
 const (
 	AppName    = "WhatsMySpeed"
-	AppVersion = "2.2.1"
+	AppVersion = "2.3.0"
 	AppAuthor  = "Shubham Bhamare"
 )
 
