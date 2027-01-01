@@ -410,30 +410,30 @@ begin
   Result := False;
   if PortableRunning then
   begin
-    FormH := 196;
-    CheckTop := 116;
-    BtnTop := 154;
+    FormH := 228;
+    CheckTop := 136;
+    BtnTop := 180;
     BodyText :=
       'Your saved settings, traffic history, and crash logs are kept by default.' + #13#10 +
       'Note: a portable copy of WhatsMySpeed is currently running and shares this folder.';
   end
   else
   begin
-    FormH := 172;
-    CheckTop := 92;
-    BtnTop := 130;
+    FormH := 200;
+    CheckTop := 108;
+    BtnTop := 152;
     BodyText :=
       'Your saved settings, traffic history, and crash logs are kept by default so you can reinstall or upgrade without losing data.';
   end;
 
 #if VER >= EncodeVer(6,6,0)
-  Form := CreateCustomForm(420, FormH, True, True);
+  Form := CreateCustomForm(468, FormH, True, True);
 #else
   Form := CreateCustomForm;
 #endif
   try
 #if VER < EncodeVer(6,6,0)
-    Form.ClientWidth := ScaleX(420);
+    Form.ClientWidth := ScaleX(468);
     Form.ClientHeight := ScaleY(FormH);
 #endif
     Form.Caption := 'WhatsMySpeed Uninstall';
@@ -441,42 +441,46 @@ begin
 
     Heading := TNewStaticText.Create(Form);
     Heading.Parent := Form;
-    Heading.Left := ScaleX(20);
-    Heading.Top := ScaleY(18);
-    Heading.Width := ScaleX(380);
+    Heading.Left := ScaleX(22);
+    Heading.Top := ScaleY(20);
+    Heading.Width := ScaleX(424);
     Heading.AutoSize := False;
-    Heading.Height := ScaleY(24);
+    Heading.Height := ScaleY(28);
+    Heading.Font.Size := 11;
     Heading.Font.Style := [fsBold];
     Heading.Caption := 'WhatsMySpeed has been removed from your computer.';
 
     Body := TNewStaticText.Create(Form);
     Body.Parent := Form;
-    Body.Left := ScaleX(20);
-    Body.Top := ScaleY(46);
-    Body.Width := ScaleX(380);
+    Body.Left := ScaleX(22);
+    Body.Top := ScaleY(54);
+    Body.Width := ScaleX(424);
     Body.AutoSize := False;
     if PortableRunning then
-      Body.Height := ScaleY(60)
+      Body.Height := ScaleY(72)
     else
-      Body.Height := ScaleY(38);
+      Body.Height := ScaleY(46);
     Body.WordWrap := True;
+    Body.Font.Size := 10;
     Body.Caption := BodyText;
 
     DeleteCheck := TNewCheckBox.Create(Form);
     DeleteCheck.Parent := Form;
-    DeleteCheck.Left := ScaleX(20);
+    DeleteCheck.Left := ScaleX(22);
     DeleteCheck.Top := ScaleY(CheckTop);
-    DeleteCheck.Width := ScaleX(380);
-    DeleteCheck.Height := ScaleY(24);
+    DeleteCheck.Width := ScaleX(424);
+    DeleteCheck.Height := ScaleY(26);
+    DeleteCheck.Font.Size := 10;
     DeleteCheck.Caption := 'Also delete saved data (%APPDATA%\WhatsMySpeed)';
     DeleteCheck.Checked := False;
 
     FinishBtn := TNewButton.Create(Form);
     FinishBtn.Parent := Form;
-    FinishBtn.Left := ScaleX(312);
+    FinishBtn.Left := ScaleX(348);
     FinishBtn.Top := ScaleY(BtnTop);
-    FinishBtn.Width := ScaleX(88);
-    FinishBtn.Height := ScaleY(26);
+    FinishBtn.Width := ScaleX(98);
+    FinishBtn.Height := ScaleY(30);
+    FinishBtn.Font.Size := 10;
     FinishBtn.Caption := 'Finish';
     FinishBtn.ModalResult := mrOk;
     FinishBtn.Default := True;
