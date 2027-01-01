@@ -502,7 +502,15 @@ func QueryTaskbarInfoWithExclusion(ignoreHWND uintptr) TaskbarInfo {
 	}
 
 	dpi := getWindowDPI(shellTray)
-	hMon, _, _ := procMonitorFromWindow.Call(shellTray, monitorDefaultToNearest)
+	autoHide := isTaskbarAutoHide()
+	hidden := tbVisible == 0
+	hMon, _, _ := procMonitorFromWindow.Call(shellTray, monitorDefaultToNull)
+	if hMon == 0 {
+		if !autoHide {
+			hidden = true
+		}
+		hMon, _, _ = procMonitorFromWindow.Call(shellTray, monitorDefaultToNearest)
+	}
 	monRect := tbRect
 	if hMon != 0 {
 		var mi monitorInfo
@@ -520,8 +528,6 @@ func QueryTaskbarInfoWithExclusion(ignoreHWND uintptr) TaskbarInfo {
 	uiaTrayRect, uiaOK := globalTrayProbe.Snapshot(shellTray, tbRect)
 	trayRect, _ := unionRect(win32TrayRect, win32OK, uiaTrayRect, uiaOK)
 
-	autoHide := isTaskbarAutoHide()
-	hidden := tbVisible == 0
 	if autoHide && !monRect.Empty() {
 		edgeTol := scaleDPIInt(4, dpi)
 		if tbRect.Width() >= tbRect.Height() {
