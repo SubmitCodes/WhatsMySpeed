@@ -137,6 +137,16 @@ Created and maintained by [Shubham Bhamare](https://github.com/theshubh77).
 
 If you find this project useful, consider giving the repository a ⭐!
 
+## ⭐ Star History
+
+<a href="https://www.star-history.com/?repos=theshubh77%2Fwhatsmyspeed&type=timeline&legend=top-left">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=theshubh77/whatsmyspeed&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=theshubh77/whatsmyspeed&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=theshubh77/whatsmyspeed&type=date&legend=top-left" />
+ </picture>
+</a>
+
 ## 📄 License & Credits
 
 - Licensed under the [MIT License](LICENSE).

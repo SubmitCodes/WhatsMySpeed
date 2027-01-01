@@ -209,8 +209,9 @@ func isWin32TrayDescendant(cls string, r, tb rect, dpi uint32, isRTL bool) bool 
 			return true
 		case "DynamicContent1",
 			"DynamicContent2",
-			"DynamicContent3":
-			// Windows 10 News and interests taskbar button sits adjacent to TrayNotifyWnd on the tray half.
+			"DynamicContent3",
+			"SIBTrayButton":
+			// Windows 10 News and interests and StartAllBack tray buttons sit on the tray half.
 			if isRTL {
 				return r.Right <= tb.Left+tb.Width()/2
 			}
@@ -240,7 +241,8 @@ func isWin32TrayDescendant(cls string, r, tb rect, dpi uint32, isRTL bool) bool 
 		return true
 	case "DynamicContent1",
 		"DynamicContent2",
-		"DynamicContent3":
+		"DynamicContent3",
+		"SIBTrayButton":
 		return r.Top >= tb.Top+tb.Height()/2
 	case "ToolbarWindow32",
 		"Windows.UI.Composition.DesktopWindowContentBridge",
@@ -298,6 +300,77 @@ func isCompactTaskbarWidgetRect(r, tb rect, dpi uint32) bool {
 		r.Bottom > tb.Top && r.Top < tb.Bottom
 }
 
+func isReBarDeskBandChild(parentCls, cls string, r, tb rect, dpi uint32) bool {
+	if parentCls != "ReBarWindow32" || r.Empty() || tb.Empty() {
+		return false
+	}
+	if isContainerOrChromeChildClass(cls) || isTaskbarChromeClass(cls) {
+		return false
+	}
+	tol := scaleDPIInt(6, dpi)
+	minDim := scaleDPIInt(12, dpi)
+	maxSpan := scaleDPIInt(480, dpi)
+	if tb.Width() >= tb.Height() {
+		maxBandW := tb.Width() / 2
+		if maxSpan < maxBandW && maxSpan > 0 {
+			maxBandW = maxSpan
+		}
+		return r.Width() >= minDim && r.Width() <= maxBandW &&
+			r.Height() >= minDim && r.Height() <= tb.Height()+tol*2 &&
+			r.Top >= tb.Top-tol && r.Bottom <= tb.Bottom+tol &&
+			r.Right > tb.Left && r.Left < tb.Right
+	}
+	maxBandH := tb.Height() / 2
+	if maxSpan < maxBandH && maxSpan > 0 {
+		maxBandH = maxSpan
+	}
+	return r.Height() >= minDim && r.Height() <= maxBandH &&
+		r.Width() >= minDim && r.Width() <= tb.Width()+tol*2 &&
+		r.Left >= tb.Left-tol && r.Right <= tb.Right+tol &&
+		r.Bottom > tb.Top && r.Top < tb.Bottom
+}
+
+func isStartSideChromeObstacle(parentCls, cls string, r, tb rect, dpi uint32, isRTL bool) bool {
+	if parentCls != "Shell_TrayWnd" || r.Empty() || tb.Empty() {
+		return false
+	}
+	switch cls {
+	case "Start", "SIBTrayButton":
+	default:
+		return false
+	}
+	if !isCompactTaskbarWidgetRect(r, tb, dpi) {
+		return false
+	}
+	startEdgeLimit := scaleDPIInt(120, dpi)
+	buttonEdgeLimit := scaleDPIInt(280, dpi)
+	if tb.Width() >= tb.Height() {
+		if isRTL {
+			if r.Left < tb.Left+tb.Width()/2 {
+				return false
+			}
+			if cls == "Start" {
+				return r.Right >= tb.Right-startEdgeLimit
+			}
+			return r.Left >= tb.Right-buttonEdgeLimit
+		}
+		if r.Right > tb.Left+tb.Width()/2 {
+			return false
+		}
+		if cls == "Start" {
+			return r.Left <= tb.Left+startEdgeLimit
+		}
+		return r.Right <= tb.Left+buttonEdgeLimit
+	}
+	if r.Bottom > tb.Top+tb.Height()/2 {
+		return false
+	}
+	if cls == "Start" {
+		return r.Top <= tb.Top+startEdgeLimit
+	}
+	return r.Bottom <= tb.Top+buttonEdgeLimit
+}
+
 func collectWin32TrayRect(shellTray, ignoreHWND uintptr, tb rect, dpi uint32, isRTL bool) (rect, bool, []rect) {
 	var out rect
 	var ok bool
@@ -305,8 +378,8 @@ func collectWin32TrayRect(shellTray, ignoreHWND uintptr, tb rect, dpi uint32, is
 	selfPID := windows.GetCurrentProcessId()
 	tbPID := getWindowProcessID(shellTray)
 
-	var walk func(parent uintptr, depth int)
-	walk = func(parent uintptr, depth int) {
+	var walk func(parent uintptr, parentCls string, depth int)
+	walk = func(parent uintptr, parentCls string, depth int) {
 		if depth > 4 || parent == 0 {
 			return
 		}
@@ -323,19 +396,27 @@ func collectWin32TrayRect(shellTray, ignoreHWND uintptr, tb rect, dpi uint32, is
 			if selfPID != 0 && childPID == selfPID {
 				continue
 			}
+			cls := getWindowClassName(child)
+			matchedDeskBand := false
 			r, rOK := getWindowRect(child)
 			if rOK {
-				cls := getWindowClassName(child)
 				if isWin32TrayDescendant(cls, r, tb, dpi, isRTL) {
 					out, ok = unionRect(out, ok, r, true)
+				} else if isReBarDeskBandChild(parentCls, cls, r, tb, dpi) {
+					widgets = append(widgets, r)
+					matchedDeskBand = true
+				} else if isStartSideChromeObstacle(parentCls, cls, r, tb, dpi, isRTL) {
+					widgets = append(widgets, r)
 				} else if childPID != 0 && childPID != tbPID && !isContainerOrChromeChildClass(cls) && !isTaskbarChromeClass(cls) && isCompactTaskbarWidgetRect(r, tb, dpi) {
 					widgets = append(widgets, r)
 				}
 			}
-			walk(child, depth+1)
+			if !matchedDeskBand {
+				walk(child, cls, depth+1)
+			}
 		}
 	}
-	walk(shellTray, 0)
+	walk(shellTray, getWindowClassName(shellTray), 0)
 
 	if !ok {
 		trayNotify := findWindowEx(shellTray, 0, "TrayNotifyWnd")

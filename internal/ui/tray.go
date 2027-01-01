@@ -325,7 +325,7 @@ func buildContextMenuItemsWithAdapters(cfg config.Config, autoStart bool, adapte
 		},
 		{isSep: true},
 		{id: cmdToggleHistory, text: "Record History", checked: cfg.HistoryEnabled},
-		{id: cmdToggleTrayIcon, text: "Show Tray Icon", checked: !cfg.HideTrayIcon},
+		{id: cmdToggleTrayIcon, text: "Show Tray Icon", checked: !cfg.HideTrayIcon, disabled: cfg.DisplayMode == config.ModeHide},
 		{id: cmdAutoStart, text: "Start with Windows", checked: autoStart},
 		{isSep: true},
 		{id: cmdOpenAbout, text: "About..."},

@@ -1,0 +1,74 @@
+name: SignPath Test Signing
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  test-sign:
+    name: Build & Test-Sign with SignPath
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build WhatsMySpeed.exe
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .\build.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload unsigned artifact
+        id: upload-unsigned-artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-whatsmyspeed
+          path: WhatsMySpeed.exe
+          if-no-files-found: error
+
+      - name: Submit signing request (test-signing)
+        id: sign-artifact
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: '${{ secrets.SIGNPATH_API_TOKEN }}'
+          organization-id: 'a874ebf3-963c-4e49-90c0-0646454e4125'
+          project-slug: 'WhatsMySpeed'
+          signing-policy-slug: 'test-signing'
+          artifact-configuration-slug: 'zip-exe'
+          github-artifact-id: '${{ steps.upload-unsigned-artifact.outputs.artifact-id }}'
+          wait-for-completion: true
+          output-artifact-directory: 'dist/signed'
+
+      - name: Verify signed executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host "Signing request ID: ${{ steps.sign-artifact.outputs.signing-request-id }}"
+          Write-Host "Signing request URL: ${{ steps.sign-artifact.outputs.signing-request-web-url }}"
+          Get-ChildItem -Path 'dist/signed' -Recurse | Format-Table FullName, Length
+          $exe = Join-Path $PWD 'dist/signed/WhatsMySpeed.exe'
+          if (-not (Test-Path $exe)) {
+            throw "Signed WhatsMySpeed.exe not found at $exe"
+          }
+          $sig = Get-AuthenticodeSignature -FilePath $exe
+          Write-Host "Signature Status: $($sig.Status)"
+          Write-Host "Status Message: $($sig.StatusMessage)"
+          if (-not $sig.SignerCertificate) {
+            throw "No Authenticode signer certificate attached to $exe"
+          }
+          Write-Host "Signer Subject: $($sig.SignerCertificate.Subject)"
+          Write-Host "Signer Issuer: $($sig.SignerCertificate.Issuer)"
+          Write-Host "Signer Thumbprint: $($sig.SignerCertificate.Thumbprint)"
+          if ($sig.TimeStamperCertificate) {
+            Write-Host "Timestamped By: $($sig.TimeStamperCertificate.Subject)"
+          }

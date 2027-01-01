@@ -1297,6 +1297,25 @@ func (a *App) computeMetrics(dpi uint32, taskbarWidth, taskbarHeight int32) layo
 				if availRows >= 16 {
 					m.rowHeight = availRows / 2
 				}
+				// On compact horizontal taskbars (e.g., StartAllBack / classic Win10 40dp or 30dp),
+				// scale default font and arrow icons into rowHeight so stacked rows never touch vertically.
+				if taskbarHeight < scaleDPIInt(44, dpi) && config.NormalizeFontSize(a.cfg.FontSize) == 0 && a.cfg.ItemSpacing < 0 {
+					minFont := scaleDPIInt(9, dpi)
+					maxRowFont := m.rowHeight - scaleDPIInt(2, dpi)
+					if maxRowFont < minFont {
+						maxRowFont = minFont
+					}
+					if m.fontPx > maxRowFont {
+						m.fontPx = maxRowFont
+					}
+					maxRowIcon := m.rowHeight - scaleDPIInt(1, dpi)
+					if maxRowIcon < minFont {
+						maxRowIcon = minFont
+					}
+					if m.iconSize > maxRowIcon {
+						m.iconSize = maxRowIcon
+					}
+				}
 			}
 		}
 	}
